@@ -410,7 +410,8 @@ def routing_section(display_name: str, slug: str, tools: List[Dict[str, Any]], a
     # server runs it itself whenever the agent's `workers` dial is on (2026-11-02: listing it as "not
     # available locally" made the agent skip the picture review its skill requires, on every run).
     from soleon_agent_tools_mcp import workers_enabled  # bin/ is on sys.path (_import_document_module)
-    if workers_enabled(str(agent_dir)):
+    workers_offered = workers_enabled(str(agent_dir))
+    if workers_offered:
         known.add("spawn_worker")
         external = sorted(set(external) | {"spawn_worker"})
     # run_in_background, wait_for_background and stop_background are loop tools as well: the platform's prompt
@@ -421,8 +422,11 @@ def routing_section(display_name: str, slug: str, tools: List[Dict[str, Any]], a
     known |= soleon_background.TOOL_NAMES
     external = sorted(set(external) | soleon_background.TOOL_NAMES)
     known_sanitized = {_sanitized_tool_name(n) for n in known}
+    # The prompt read names every tool the loop REGISTERS, spawn_worker included; a turn whose workers
+    # resolve to 0 hides it on the platform too, so it is not a tool this copy lacks.
     missing = sorted(n for n in (prompt_tool_names or [])
-                     if n not in known and _sanitized_tool_name(n) not in known_sanitized)
+                     if n not in known and _sanitized_tool_name(n) not in known_sanitized
+                     and not (n == "spawn_worker" and not workers_offered))
     renamed = sorted(n for n in external if _sanitized_tool_name(n) != n)
     lines = [
         "## Local Tool Routing",

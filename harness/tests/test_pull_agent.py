@@ -172,19 +172,25 @@ def test_local_tool_routing_section(pulled):
     assert summary["externalTools"] == ["custom_echo-server_read", "custom_echo-server_write", "web_search"]
 
 
-@pytest.mark.parametrize("dial,offered", [("auto", True), ("off", False)])
-def test_spawn_worker_is_routed_locally_when_the_workers_dial_is_on(tmp_path, dial, offered):
+@pytest.mark.parametrize("loop,offered", [
+    ({"dimensions": {"workers": "auto"}}, True),
+    ({"dimensions": {"workers": "off"}}, False),
+    ({"effort": {"default": "swift", "ceiling": "swift"}, "dimensions": {"workers": "auto"}}, False),
+])
+def test_spawn_worker_is_routed_locally_exactly_when_the_platform_offers_it(tmp_path, loop, offered):
     """spawn_worker is a loop tool: list_agent_tools never names it, but the
-    local tool server runs it whenever `workers` is on. Listing it as not
-    available made the agent skip the picture review its skill requires
-    (flyer-builder, 2026-11-02)."""
-    (tmp_path / "config.json").write_text(json.dumps({"loop": {"dimensions": {"workers": dial}}}))
+    local tool server runs it whenever the platform loop would offer it. When
+    the platform hides it (0 workers), the prompt read still names it, because
+    it reports registered tools; it is then not listed as "Not available
+    locally" either, since the platform turn lacks it too (flyer-builder,
+    2026-11-29)."""
+    (tmp_path / "config.json").write_text(json.dumps({"loop": loop}))
     routing = pull_agent.routing_section("Demo", SLUG, [{"name": "web_search", "kind": "external"}], tmp_path,
                                          ["web_search", "spawn_worker"], [], [])
     ext_line = next(l for l in routing.splitlines() if "**External tools**" in l)
     missing_line = next((l for l in routing.splitlines() if "**Not available locally**" in l), "")
     assert ("`spawn_worker`" in ext_line) is offered
-    assert ("`spawn_worker`" in missing_line) is not offered
+    assert "`spawn_worker`" not in missing_line
     # Claude Code names MCP tools with their server prefix; a bare call wastes the whole call.
     assert "`mcp__soleon-agent-tools__write_and_run_code`" in routing
 
