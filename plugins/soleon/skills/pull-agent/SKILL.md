@@ -184,6 +184,11 @@ identically).
 From the script's JSON summary tell the user, in plain words:
 1. What was pulled: source (draft vs deployed dev config), the `draftEtag`,
    the local model (and the platform model), the effort dial if set.
+   Say that the local agent carries the Turn Controls a platform turn adds
+   (`turnControls`: the effort and planning instructions, in the platform's own
+   words) and runs at the platform's thinking level (`thinking`). When
+   `turnControls` is null the server is too old to send them: say local runs
+   then miss those instructions and may behave differently from the platform.
 2. The files: the subagent path, `$DIR`, skill and eval counts, workspace
    file count, and the configured subagents and workflows the agent now holds
    as tools (it calls them itself; each subagent can also be talked to directly

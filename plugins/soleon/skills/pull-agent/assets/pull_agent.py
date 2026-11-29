@@ -914,9 +914,20 @@ def materialize(args: argparse.Namespace) -> int:
     patched, applied = patch_prompt_paths(prompt_text, agent_dir)
     routing = routing_section(display_name, slug, tools, agent_dir, prompt_result.get("toolNames") or [], helpers, workflows)
     body = patched.rstrip("\n") + "\n\n" + routing
+    # Every platform turn carries a Turn Controls note (effort and planning
+    # instructions) that the system prompt does not hold. The platform hands
+    # over its exact text, so the local agent works under the same instructions
+    # (Flyer Builder 2026-11-29: Swift's "single direct pass" made the platform
+    # build whole pages; the local copy never saw it, and its waits did not
+    # predict the platform's). An older server sends none.
+    turn_note = str(prompt_result.get("turnControlsNote") or "").strip()
+    if turn_note:
+        body = body.rstrip("\n") + "\n\n" + turn_note + "\n"
 
     pulled_at = _now_iso()
-    effort = effort_of(config)
+    # The platform sends the model a thinking level per turn (the `thinking`
+    # setting, else the effort level); run the local model at that level.
+    effort = EFFORT_MAP.get(str(prompt_result.get("thinking") or "")) or effort_of(config)
     # <root>/.soleon/agents/<slug> → <root>; any other layout uses the cwd.
     if agent_dir.parent.name == "agents" and agent_dir.parents[1].name == ".soleon":
         project_root = agent_dir.parents[2]
@@ -1022,6 +1033,10 @@ def materialize(args: argparse.Namespace) -> int:
     summary = {
         "slug": slug, "displayName": display_name, "source": pull["source"], "draftEtag": pull["draftEtag"],
         "model": args.model, "platformModel": platform_model or None, "effort": effort,
+        # The Turn Controls note the platform adds to every turn, now in the
+        # local agent; null when the server is too old to send it.
+        "turnControls": prompt_result.get("turnControls") if turn_note else None,
+        "thinking": prompt_result.get("thinking") or None,
         "subagentFile": str(main_path), "helpers": [str(p) for p in helper_paths],
         "workflows": [str(p) for p in workflow_paths],
         "skills": skill_ids, "evals": eval_files, "workspaceFiles": ws_files,
