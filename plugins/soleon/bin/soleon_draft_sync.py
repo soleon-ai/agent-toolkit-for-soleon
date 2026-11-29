@@ -265,18 +265,18 @@ def sync(agent_dir: Path, kind: str, detail: str, client_factory=SoleonMcpClient
     if expected is not None:
         arguments["expected_updated_at"] = expected
 
-    try:
-        envelope = client.call_tool("patch_agent_draft", arguments)
-    except ToolError as exc:
-        payload = exc.payload or {}
-        if payload.get("conflict"):
-            envelope = payload
-        else:
-            _stderr("Soleon refused the draft save: {}".format(describe_error(payload) if payload.get("error") else exc))
-            return EXIT_BLOCK
-    except SoleonClientError as exc:
-        _stderr("Soleon draft save failed: {}".format(exc))
+    envelope = _patch(client, arguments)
+    if envelope is None:
         return EXIT_BLOCK
+    if _is_no_draft(envelope) and "expected_updated_at" in arguments:
+        # The draft this copy was pulled from has been deployed or deleted since,
+        # so its etag guards a draft that no longer exists (409 NO_DRAFT). Saving
+        # without the guard creates a new draft from the published agent with
+        # this change on it, which is what the platform's answer says to do.
+        arguments = {k: v for k, v in arguments.items() if k != "expected_updated_at"}
+        envelope = _patch(client, arguments)
+        if envelope is None:
+            return EXIT_BLOCK
 
     if isinstance(envelope, dict) and envelope.get("conflict"):
         current = envelope.get("current_draft") or {}
@@ -285,6 +285,14 @@ def sync(agent_dir: Path, kind: str, detail: str, client_factory=SoleonMcpClient
         return EXIT_BLOCK
     if is_platform_error(envelope):
         _stderr("Soleon draft save failed: {}".format(describe_error(envelope)))
+        return EXIT_BLOCK
+    status = envelope.get("status") if isinstance(envelope, dict) else None
+    if _is_no_draft(envelope) or (isinstance(status, int) and not 200 <= status < 300):
+        # A refusal in any other shape (no `error` key) is still a refusal: the
+        # save did not land, so the local copy must NOT be rebuilt from the
+        # platform, which would overwrite the edit with the published text.
+        _stderr("Soleon refused the draft save (HTTP {}): {} The local file is unchanged; save it again "
+                "to retry.".format(status, envelope.get("detail") or json.dumps(envelope)[:500]))
         return EXIT_BLOCK
 
     body = doc.unwrap(envelope)
@@ -310,6 +318,28 @@ def sync(agent_dir: Path, kind: str, detail: str, client_factory=SoleonMcpClient
     sys.stdout.write(json.dumps({"systemMessage": message}) + "\n")
     sys.stdout.flush()
     return EXIT_OK
+
+
+def _patch(client, arguments: Dict[str, Any]) -> Any:
+    """One `patch_agent_draft` call. A conflict or no-draft answer delivered as a
+    tool error comes back as its envelope; any other failure is reported and
+    answers None."""
+    try:
+        return client.call_tool("patch_agent_draft", arguments)
+    except ToolError as exc:
+        payload = exc.payload or {}
+        if payload.get("conflict") or payload.get("no_draft"):
+            return payload
+        _stderr("Soleon refused the draft save: {}".format(describe_error(payload) if payload.get("error") else exc))
+        return None
+    except SoleonClientError as exc:
+        _stderr("Soleon draft save failed: {}".format(exc))
+        return None
+
+
+def _is_no_draft(envelope: Any) -> bool:
+    """The platform's answer to a save guarded on a draft that no longer exists."""
+    return isinstance(envelope, dict) and bool(envelope.get("no_draft"))
 
 
 def _now_iso() -> str:
