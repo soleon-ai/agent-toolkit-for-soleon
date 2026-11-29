@@ -76,3 +76,22 @@ def test_a_save_keeps_unchanged_live_files_and_sends_edited_ones(tmp_path):
     assert files["engine/big.py"]["content"] == "x = 2\n"
     assert files["references/2-brand.md"]["content"] == "draft edit"
     assert files["assets/logo.png"] == {"path": "assets/logo.png", "enabled": True, "size": 10, "mime": "image/png"}
+
+
+def test_a_save_drops_the_drafts_old_upload_key_from_a_file_it_sends(tmp_path):
+    # A draft that took a file as an upload lists it with `staged`. The platform refuses an entry with
+    # both `content` and `staged` ("at most one of content/staged/from per entry", 2026-11-28), so the
+    # local text replaces the old key, and a file still equal to the live copy goes as path only.
+    filled = pull_agent.fill_live_files([SKILL], LIVE, has_draft=True)
+    doc.write_skills(tmp_path, filled)
+    old = {"key": "staged/flyer/abc", "size": 9}
+    draft = {**SKILL, "files": [{**f, "staged": old} if f["path"] != "assets/logo.png" else f
+                                for f in SKILL["files"]]}
+    (tmp_path / "skills/builder/references/2-brand.md").write_text("local edit", encoding="utf-8")
+    (rebuilt,) = doc.read_skills(tmp_path, [draft])
+    files = {f["path"]: f for f in rebuilt["files"]}
+    assert files["references/2-brand.md"] == {"path": "references/2-brand.md", "enabled": True,
+                                              "content": "local edit"}
+    assert files["references/1-brief.md"] == {"path": "references/1-brief.md", "enabled": True}
+    for f in rebuilt["files"]:
+        assert sum(k in f for k in ("content", "staged", "from")) <= 1, f
