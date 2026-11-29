@@ -652,3 +652,38 @@ def test_fetch_result_refuses_an_expired_link_body(tmp_path):
     proc = _run("fetch-result", "--url", src.as_uri(), "--out", str(out), cwd=tmp_path)
     assert proc.returncode != 0 and "get_agent_tool_result" in proc.stderr
     assert not out.exists()
+
+
+TURN_NOTE = ("# For this turn\n\n## Turn Controls\n\nEffort level: SWIFT \u2014 prioritise SPEED.\n\n"
+             "Planning depth: MINIMAL. Answer in a single direct pass.")
+
+
+def test_the_local_agent_carries_the_platforms_turn_controls_and_thinking_level(tmp_path):
+    """Flyer Builder, 2026-11-29: on the platform every turn carried Swift's
+    "Answer in a single direct pass", so the agent built whole pages; the local
+    copy never saw it and built in small parts, so local waits did not predict
+    the platform's. The pull now adds the platform's own note, and runs the local
+    model at the thinking level the platform sends (here swift, under a
+    thorough effort band)."""
+    agent_dir = make_pulled_dir(tmp_path)
+    envelope = json.loads((agent_dir / "prompt.json").read_text(encoding="utf-8"))
+    envelope["result"].update({"turnControls": ["Effort level: SWIFT \u2014 prioritise SPEED.",
+                                                "Planning depth: MINIMAL. Answer in a single direct pass."],
+                               "turnControlsNote": TURN_NOTE, "thinking": "swift"})
+    (agent_dir / "prompt.json").write_text(json.dumps(envelope), encoding="utf-8")
+    proc = _run("materialize", "--slug", SLUG, "--dir", str(agent_dir), "--server-url", SERVER_URL,
+                "--model", "sonnet", "--plugin-root", str(PLUGIN), cwd=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    summary = json.loads(proc.stdout)
+    text = (tmp_path / ".claude" / "agents" / f"{SLUG}.md").read_text(encoding="utf-8")
+    assert text.rstrip("\n").endswith(TURN_NOTE)
+    assert "effort: low\n" in _frontmatter(text)  # the platform's thinking level, not the band's "high"
+    assert summary["turnControls"][1].startswith("Planning depth: MINIMAL")
+    assert summary["thinking"] == "swift" and summary["effort"] == "low"
+
+
+def test_an_older_server_without_turn_controls_keeps_the_bands_effort(pulled):
+    root, agent_dir, summary = pulled
+    text = (root / ".claude" / "agents" / f"{SLUG}.md").read_text(encoding="utf-8")
+    assert "## Turn Controls" not in text
+    assert summary["turnControls"] is None and summary["thinking"] is None and summary["effort"] == "high"
