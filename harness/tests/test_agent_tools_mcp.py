@@ -1227,11 +1227,27 @@ def test_the_worker_runs_read_only_with_the_platform_workers_prompt(tmp_path):
     assert "--worker" in tool_args
 
 
-def test_workers_follow_the_agents_workers_dial(tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps({"loop": {"effort": {"workers": "auto"}}}))
-    assert shim.workers_enabled(str(tmp_path)) is True
-    (tmp_path / "config.json").write_text(json.dumps({"loop": {"effort": {"workers": "off"}}}))
-    assert shim.workers_enabled(str(tmp_path)) is False
+@pytest.mark.parametrize("effort, workers, offered", [
+    # auto follows the band's default stop: Swift allows 0 workers, so the platform hides spawn_worker
+    ({"default": "swift", "ceiling": "swift"}, "auto", False),
+    ({"default": "swift", "ceiling": "exhaustive"}, "auto", False),  # a turn starts at the default
+    ({"default": "balanced", "ceiling": "balanced"}, "auto", True),
+    (None, None, True),  # no band: the platform default is Balanced
+    # a pinned stop decides, whatever the band
+    ({"default": "swift", "ceiling": "swift"}, "low", True),
+    ({"default": "swift", "ceiling": "swift"}, "on", False),  # "on" means the band's ceiling: Swift
+    ({"default": "swift", "ceiling": "thorough"}, "on", True),
+    ({"default": "thorough", "ceiling": "thorough"}, "off", False),
+    ({"default": "swift", "ceiling": "swift"}, {"default": "thorough", "ceiling": "exhaustive"}, True),
+])
+def test_spawn_worker_is_offered_when_the_platform_would(tmp_path, effort, workers, offered):
+    loop = {}
+    if effort is not None:
+        loop["effort"] = effort
+    if workers is not None:
+        loop["dimensions"] = {"workers": workers}
+    (tmp_path / "config.json").write_text(json.dumps({"loop": loop}))
+    assert shim.workers_enabled(str(tmp_path)) is offered
 
 
 def test_an_extraction_job_file_rides_every_platform_call(soleon, tmp_path):

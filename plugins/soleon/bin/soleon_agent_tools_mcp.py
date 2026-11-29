@@ -1012,26 +1012,59 @@ def worker_tool_names(tools: List[Dict[str, Any]]) -> List[str]:
     return out
 
 
+#: shared/effort.py: the band stops, and the worker count each level allows (`_PARALLELISM_WORKERS`).
+_EFFORT_STOPS = ("swift", "balanced", "thorough", "exhaustive")
+_WORKERS_AT_LEVEL = (0, 2, 4, 8)
+#: shared/loop_contract.py `PIN_SYNONYMS["workers"]`.
+_WORKERS_PIN_SYNONYMS = {"low": "balanced", "medium": "thorough", "high": "exhaustive"}
+
+
 def workers_enabled(agent_dir: str) -> bool:
-    """The agent's loop offers spawn_worker unless its `workers` dial is off."""
+    """Whether the platform loop offers spawn_worker at the start of this agent's turn.
+
+    maverick hides spawn_worker when `LoopConfig.parallelism_workers()` is 0 (loop.py
+    `_parallelism_enabled`). That count comes from the `workers` dimension: a pinned stop sets the level,
+    and `auto` (or no value) follows the effort band's DEFAULT stop, so a Swift agent gets no workers.
+    shared/effort.py `_stop_for` / `_resolved_level`, at escalation 0 (the platform can raise an auto
+    dimension toward the band's ceiling for a broad request; the local run starts at the default, as a
+    platform turn does). Offering the tool when the platform hides it changed what the agent did
+    (flyer-builder, 2026-11-29: the local copy sent its picture review to a worker; the platform agent,
+    told the tool was missing, reviewed the pictures itself)."""
     try:
         with open(os.path.join(agent_dir, "config.json"), "r", encoding="utf-8") as fh:
             config = json.load(fh)
     except (OSError, ValueError):
         return False
+    loop = config.get("loop") if isinstance(config, dict) else None
+    loop = loop if isinstance(loop, dict) else {}
+    effort = loop.get("effort") if isinstance(loop.get("effort"), dict) else {}
 
-    def find(node: Any) -> Any:
-        if isinstance(node, dict):
-            if "workers" in node and not isinstance(node["workers"], (dict, list)):
-                return node["workers"]
-            for v in node.values():
-                hit = find(v)
-                if hit is not None:
-                    return hit
-        return None
+    def stop(value: Any, fallback: str) -> str:
+        v = value.strip().lower() if isinstance(value, str) else ""
+        return v if v in _EFFORT_STOPS else fallback
 
-    dial = find(config)
-    return dial not in (None, False, 0, "0", "off", "none")
+    default = stop(effort.get("default"), "balanced")  # shared/effort_contract.py DEFAULT
+    ceiling = stop(effort.get("ceiling"), default)
+    if _EFFORT_STOPS.index(ceiling) < _EFFORT_STOPS.index(default):
+        ceiling = default
+
+    def pin(raw: Any) -> Optional[str]:
+        if not isinstance(raw, str):
+            return None
+        v = raw.strip().lower()
+        if v in ("on", "true", "enabled", "yes", "1"):
+            v = ceiling
+        elif v in ("off", "false", "disabled", "no", "none", "0"):
+            v = "swift"
+        else:
+            v = _WORKERS_PIN_SYNONYMS.get(v, v)
+        return None if v in ("", "auto") else v
+
+    dims = loop.get("dimensions") if isinstance(loop.get("dimensions"), dict) else {}
+    raw = dims.get("workers")
+    chosen = (pin(raw.get("default")) or pin(raw.get("ceiling"))) if isinstance(raw, dict) else pin(raw)
+    level = _EFFORT_STOPS.index(chosen) if chosen in _EFFORT_STOPS else _EFFORT_STOPS.index(default)
+    return _WORKERS_AT_LEVEL[level] > 0
 
 
 class LocalSpawnWorker(LocalWorkerRunner):
