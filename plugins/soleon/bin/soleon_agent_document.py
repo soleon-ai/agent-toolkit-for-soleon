@@ -375,6 +375,10 @@ def read_skills(agent_dir: Path, snapshot_skills: Optional[List[Dict[str, Any]]]
                     prev.pop("content", None)
                 else:
                     prev["content"] = text
+                # The local text is this save's source. A draft entry's `staged` / `from` names an
+                # earlier upload, and the platform refuses an entry with more than one source.
+                prev.pop("staged", None)
+                prev.pop("from", None)
             prev["path"] = rel
             prev.pop("stagedMissing", None)
             files.append(prev)
