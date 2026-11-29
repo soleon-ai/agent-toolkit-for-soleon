@@ -332,6 +332,53 @@ def test_first_save_without_a_draft_omits_expected_updated_at(tmp_path, capsys):
     assert "draft created" in json.loads(out)["systemMessage"]
 
 
+NO_DRAFT_ANSWER = {"status": 409, "no_draft": True, "conflict": False,
+                   "detail": "No edit draft exists for this agent.", "current_draft": {},
+                   "next_action": "Retry patch_agent_draft without expected_updated_at"}
+
+
+def test_a_save_after_the_draft_was_deployed_creates_a_new_draft_with_the_edit(agent_dir, capsys):
+    """Flyer Builder, 2026-11-29: the pulled draft was deployed, then a skill was
+    edited. The save carried the old draft's etag, the platform answered NO_DRAFT,
+    and the hook reported success and rebuilt the local copy from the published
+    agent, erasing the edit. The save now retries without the guard."""
+    class DeployedClient(FakeClient):
+        def __init__(self, server_url):
+            super().__init__(server_url)
+            self.answers = [NO_DRAFT_ANSWER,
+                            {"status": 201, "body": {"patched": True, "draft_created": True, "draft_etag": "77",
+                                                     "changed_keys": ["soul"], "deleted_keys": []}}]
+            self.draft_after_save = draft_envelope(True, "77")
+
+        def call_tool(self, name, arguments):
+            if name == "patch_agent_draft":
+                self.patch_answer = self.answers.pop(0)
+            return super().call_tool(name, arguments)
+
+    (agent_dir / "SOUL.md").write_text("mine", encoding="utf-8")
+    code, out, err = _run_hook(agent_dir / "SOUL.md", capsys, factory=DeployedClient)
+    assert code == 0, err
+    patches = [args for name, args in FakeClient.instances[0].calls if name == "patch_agent_draft"]
+    assert len(patches) == 2
+    assert patches[0]["expected_updated_at"] == 1726560000000 and "expected_updated_at" not in patches[1]
+    assert patches[1]["changes"]["soul"] == "mine"
+    assert json.loads((agent_dir / "pull.json").read_text())["draftEtag"] == "77"
+    assert "draft created" in json.loads(out)["systemMessage"]
+
+
+def test_a_refusal_without_an_error_key_blocks_and_keeps_the_local_edit(agent_dir, capsys):
+    class StillNoDraftClient(FakeClient):
+        def __init__(self, server_url):
+            super().__init__(server_url)
+            self.patch_answer = NO_DRAFT_ANSWER
+
+    (agent_dir / "SOUL.md").write_text("mine", encoding="utf-8")
+    code, out, err = _run_hook(agent_dir / "SOUL.md", capsys, factory=StillNoDraftClient)
+    assert code == 2 and out == "" and "No edit draft exists" in err
+    assert (agent_dir / "SOUL.md").read_text(encoding="utf-8") == "mine"
+    assert {name for name, _ in FakeClient.instances[0].calls} == {"patch_agent_draft"}  # no rebuild
+
+
 def test_no_change_answer_is_reported_not_treated_as_failure(agent_dir, capsys):
     class NoChangeClient(FakeClient):
         def __init__(self, server_url):
