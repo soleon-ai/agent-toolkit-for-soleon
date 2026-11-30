@@ -199,7 +199,7 @@ def _rebuild_local_copy(agent_dir: Path, client, slug: str, app_env: str,
     to act on it three times).
 
     The read-back is not optional: the subagent body is the PLATFORM-RENDERED
-    system prompt (`pull_agent.py` materialize → `patch_prompt_paths`), not the
+    system prompt (`pull_agent.py` materialize), not the
     local SOUL.md, so re-materializing from local files alone would rebuild the
     file from the old prompt and change nothing. `refresh()` re-syncs the test
     chat as part of the same read sequence, so the save keeps that guarantee.

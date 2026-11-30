@@ -1,10 +1,11 @@
 """pull_agent.py materialize — the deterministic core of /pull-agent.
 
 Against an inline draft document, tool list and assembled prompt: the files it
-writes, the subagent frontmatter, the Local Tool Routing section (every external
-tool, the approval rule, workspace tools), the container→local path rewrites,
-helper subagents + workflow skills from `config.subagents`, and the small
-subcommands (default-model, adopt-etag)."""
+writes, the subagent frontmatter, the platform prompt kept unchanged (its
+container paths included) with only the transport's Local Tool Routing lines
+after it, helper subagents + workflow skills from `config.subagents` under the
+names the platform's model calls them by, and the small subcommands
+(default-model, adopt-etag)."""
 from __future__ import annotations
 
 import json
@@ -116,99 +117,50 @@ def test_subagent_frontmatter_and_body(pulled):
     # read the overflow copy of a large tool result (…/tool-results/*.txt)
     # that Claude Code writes there instead of returning it inline.
     readable = [ws[i + 1] for i, a in enumerate(ws) if a == "--readable"]
-    assert readable == [str(agent_dir.resolve()),
-                        str(root / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(root.resolve())))]
-    assert "**Large tool results**" in text and "tool-results/" in text
+    assert readable == [str(root / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(root.resolve())))]
+    # /app/agent-config is the pulled agent's dir; the server opens only its skills/ (the platform's rule).
+    assert [ws[i + 1] for i, a in enumerate(ws) if a == "--config-dir"] == [str(agent_dir.resolve())]
+    assert "**A result Claude Code saved to a file**" in text
     tools_args = re.search(r"soleon-agent-tools:\n\s+type: stdio\n\s+command: \S.*\n\s+args: (\[.*?\])(?:\n|$)", fm)
     assert tools_args, fm
     ta = json.loads(tools_args.group(1))
     assert ta == [str(PLUGIN / "bin" / "soleon_newest.py"), str(PLUGIN / "bin" / "soleon_agent_tools_mcp.py"), "--slug", SLUG,
                   "--tools", str(agent_dir.resolve() / "tools.json"), "--server-url", SERVER_URL]
     body = text[len(fm) + 8:]
-    # the platform prompt survives byte-identical except for the path rewrites
-    assert SOUL in body
-    assert "Follow the personality and instructions in SOUL.md below." in body
-    assert "/mnt/workspace" not in body and "/app/agent-config" not in body
-    assert f"Your workspace is at: {agent_dir.resolve() / 'workspace'}" in body
-    assert f"{agent_dir.resolve()}/skills/cite-sources/SKILL.md" in body
-    assert f"Everything under {agent_dir.resolve()} is readable" in body
-    assert "/mnt/workspace -> " in " ".join(summary["pathRewrites"])
+    # The platform prompt is the body's start, byte for byte: its container paths stay, because the
+    # workspace server serves them (a rewritten prompt disagreed with the skills, which name them too).
+    prompt = json.loads((agent_dir / "prompt.json").read_text(encoding="utf-8"))["result"]["prompt"]
+    assert body.lstrip("\n").startswith(prompt.rstrip("\n") + "\n\n## Local Tool Routing\n")
+    assert "Your workspace is at: /mnt/workspace" in body and "/app/agent-config/skills/cite-sources/SKILL.md" in body
+    assert str(agent_dir.resolve()) not in body
+    assert "pathRewrites" not in summary
 
 
 def test_local_tool_routing_section(pulled):
+    """Only what the transport needs for a call to work: the prefixed names, Claude Code's own result files,
+    and taking back Claude Code's subagent note. No tool guide, no behaviour: every tool already carries the
+    platform's own name, description and schema."""
     root, agent_dir, summary = pulled
     body = (root / ".claude" / "agents" / f"{SLUG}.md").read_text(encoding="utf-8")
     assert body.count("## Local Tool Routing") == 1
     routing = body.split("## Local Tool Routing", 1)[1]
-    ext_line = next(l for l in routing.splitlines() if "**External tools**" in l)
-    for name in ("web_search", "custom_echo-server_read", "custom_echo-server_write"):
-        assert f"`{name}`" in ext_line
-    assert "`read_file`" not in ext_line
-    ws_line = next(l for l in routing.splitlines() if "**Workspace tools**" in l)
-    assert "`read_file`" in ws_line and "`write_file`" in ws_line and "soleon-workspace" in ws_line
-    approval_line = next(l for l in routing.splitlines() if "**Approval rule**" in l)
-    assert "`custom_echo-server_write`" in approval_line and "`approved: true`" in approval_line
-    assert "`custom_echo-server_read`" not in approval_line
-    assert "BEFORE calling" in approval_line
-    assert "`attach_file`" in routing  # in the prompt's toolNames but not routable locally
-    # The shim's four tools are ALWAYS listed as workspace tools, even when the
-    # platform list carries none (maverick's filesystem tools are child-native).
-    for name in ("read_file", "write_file", "edit_file", "list_dir"):
-        assert f"`{name}`" in ws_line
-    # The prompt spells hyphenated tool names sanitized (underscores); the
-    # routing section maps them back and never reports them as missing.
-    names_line = next(l for l in routing.splitlines() if "**Tool names**" in l)
-    assert "`custom_echo-server_read` (prompt: `custom_echo_server_read`)" in names_line
-    missing_line = next((l for l in routing.splitlines() if "**Not available locally**" in l), "")
-    assert "custom_echo_server_read" not in missing_line and "read_file" not in missing_line
-    assert "channels, the daily token budgets, schedules, guardrails, online eval sampling" in routing
-    assert "The Per Message Token Budget IS enforced" in routing
+    lines = [l for l in routing.splitlines() if l.strip()]
+    assert len(lines) == 3, lines
+    assert "`mcp__soleon-workspace__<name>`" in lines[0] and "`mcp__soleon-agent-tools__write_and_run_code`" in lines[0]
+    assert "\"No such tool\"" in lines[0]
+    assert "read that file with `read_file`" in lines[1]
     # Claude Code's own subagent note (share relevant file paths in the final response) is not a
     # Soleon instruction; the local copy must say so, or its replies list files the platform agent
     # never mentions (the Flyer Builder reported its scratch notes, 2026-11-22).
-    reply_line = next(l for l in routing.splitlines() if "**Your final response is the reply Soleon would send" in l)
-    assert "to the person" in reply_line and "does not apply" in reply_line
+    assert "**Your final response is the reply Soleon would send to the person**" in lines[2]
+    assert "does not apply" in lines[2]
+    for gone in ("External tools", "Approval rule", "Not available locally", "Background calls",
+                 "Not emulated locally", "Per Message Token Budget", "Whose account", "Configured subagents",
+                 "Integration helpers", "LOCAL emulation"):
+        assert gone not in routing, gone
+    assert len(routing) < 1000
     assert summary["approvalGated"] == ["custom_echo-server_write"]
     assert summary["externalTools"] == ["custom_echo-server_read", "custom_echo-server_write", "web_search"]
-
-
-@pytest.mark.parametrize("loop,offered", [
-    ({"dimensions": {"workers": "auto"}}, True),
-    ({"dimensions": {"workers": "off"}}, False),
-    ({"effort": {"default": "swift", "ceiling": "swift"}, "dimensions": {"workers": "auto"}}, False),
-])
-def test_spawn_worker_is_routed_locally_exactly_when_the_platform_offers_it(tmp_path, loop, offered):
-    """spawn_worker is a loop tool: list_agent_tools never names it, but the
-    local tool server runs it whenever the platform loop would offer it. When
-    the platform hides it (0 workers), the prompt read still names it, because
-    it reports registered tools; it is then not listed as "Not available
-    locally" either, since the platform turn lacks it too (flyer-builder,
-    2026-11-29)."""
-    (tmp_path / "config.json").write_text(json.dumps({"loop": loop}))
-    routing = pull_agent.routing_section("Demo", SLUG, [{"name": "web_search", "kind": "external"}], tmp_path,
-                                         ["web_search", "spawn_worker"], [], [])
-    ext_line = next(l for l in routing.splitlines() if "**External tools**" in l)
-    missing_line = next((l for l in routing.splitlines() if "**Not available locally**" in l), "")
-    assert ("`spawn_worker`" in ext_line) is offered
-    assert "`spawn_worker`" not in missing_line
-    # Claude Code names MCP tools with their server prefix; a bare call wastes the whole call.
-    assert "`mcp__soleon-agent-tools__write_and_run_code`" in routing
-
-
-def test_the_background_tools_are_routed_locally_never_listed_as_missing(tmp_path):
-    """The platform's prompt names run_in_background, wait_for_background and stop_background, and the
-    agent's own local tool server always serves them. Listing them under "Not available locally" contradicted
-    the skill's "every build in the background" and the agent built in the foreground (flyer-builder r41/r44,
-    2026-11-25)."""
-    (tmp_path / "config.json").write_text(json.dumps({"loop": {}}))
-    names = ["web_search", "run_in_background", "wait_for_background", "stop_background", "emit_plan"]
-    routing = pull_agent.routing_section("Demo", SLUG, [{"name": "web_search", "kind": "external"}], tmp_path,
-                                         names, [], [])
-    ext_line = next(l for l in routing.splitlines() if "**External tools**" in l)
-    missing_line = next((l for l in routing.splitlines() if "**Not available locally**" in l), "")
-    for name in ("run_in_background", "wait_for_background", "stop_background"):
-        assert f"`{name}`" in ext_line and f"`{name}`" not in missing_line
-    assert "`emit_plan`" in missing_line  # a tool the local server does not serve stays listed
 
 
 def test_helper_subagents_and_workflows(pulled):
@@ -249,26 +201,21 @@ def test_helper_subagents_and_workflows(pulled):
     assert "**Assign.**" in m and "**Review.**" in m and "**Next decision.**" in m
     assert "at most 2 concrete assignments" in m and "at most 3 assignment rounds" in m
     assert "Every question answered." in m
-    # Members are TOOLS the manager calls by id, not Agent-tool subagents.
-    assert "- `subagent_res1` — Researcher" in m and "- `subagent_wri1` — Writer" in m
+    # Members are TOOLS the manager calls by the names the platform's model sees, not Agent-tool subagents.
+    assert "- `researcher_subagent` — Researcher" in m and "- `writer_subagent` — Writer" in m
     assert "Agent tool" not in m and f"{SLUG}--subagent_res1" not in m
     p = peer.read_text(encoding="utf-8")
     assert "For up to 2 rounds" in p and "Agreement." in p and "reviewed draft" in p
-    # The agent calls them as tools, exactly as on the platform.
-    main = (root / ".claude" / "agents" / f"{SLUG}.md").read_text(encoding="utf-8")
-    routing = main.split("## Local Tool Routing", 1)[1]
-    assert "**Configured subagents and workflows are tools**" in routing
-    assert "never do its work yourself" in routing
-    assert "- `subagent_res1` — subagent Researcher" in routing
-    assert "- `workflow_mgr1` — workflow Research team (manager mode; members: `subagent_res1`, `subagent_wri1`)" in routing
-    assert "the driving session runs it" not in routing
-    missing_line = next((l for l in routing.splitlines() if "**Not available locally**" in l), "")
-    assert "subagent_res1" not in missing_line and "workflow_mgr1" not in missing_line
     assert set(summary["helpers"]) == {str(res), str(wri)}
     # delegates.json: what the agent's tool server runs for each of them
     d = json.loads((agent_dir / "delegates.json").read_text())["delegates"]
     assert set(d) == {"subagent_res1", "subagent_wri1", "workflow_mgr1", "workflow_peer1"}  # disabled → absent
     assert d["subagent_res1"]["kind"] == "subagent" and d["subagent_res1"]["offered"] is True
+    # The tool names the platform's model calls them by (maverick delegation.model_names): the display
+    # name in tool-name form, over every record in config order, the disabled one included.
+    assert {k: v["modelName"] for k, v in d.items()} == {
+        "subagent_res1": "researcher_subagent", "subagent_wri1": "writer_subagent",
+        "workflow_mgr1": "research_team_workflow", "workflow_peer1": "debate_workflow"}
     assert d["subagent_res1"]["model"] == "sonnet" and d["subagent_wri1"]["model"] == "opus"
     assert set(d["subagent_res1"]["external"]) == {"custom_echo-server_read", "web_search"}
     assert d["subagent_wri1"]["external"] == []
@@ -458,14 +405,16 @@ def test_agents_dir_created_is_false_when_it_already_existed(tmp_path):
 # the same server installed under another plugin name names a different rule.
 TOOLKIT_RULE = "mcp__plugin_soleon_soleon__*"
 RULES = ["mcp__soleon-workspace", "mcp__soleon-agent-tools",
-         "Edit(/.soleon/agents/**)", "Write(/.soleon/agents/**)", TOOLKIT_RULE]
+         "Edit(/.soleon/agents/**)", TOOLKIT_RULE]
 
 
 def test_permission_allow_rules_merged_into_project_local_settings(pulled):
     """Claude Code would otherwise prompt before every tool call the subagent
-    makes, and DENY every edit to the pulled agent itself; the four allow rules
-    are merged into the project's settings.local.json (never replacing what is
-    there)."""
+    makes, and DENY every edit to the pulled agent itself; the allow rules are
+    merged into the project's settings.local.json (never replacing what is
+    there). No Write(path) rule: Claude Code checks writes against Edit rules
+    only, and 2.1.332 warns about a Write rule on every run; one an earlier pull
+    wrote is removed."""
     root, agent_dir, summary = pulled
     path = root / ".claude" / "settings.local.json"
     assert summary["permissions"]["settingsFile"] == str(path)
@@ -473,19 +422,25 @@ def test_permission_allow_rules_merged_into_project_local_settings(pulled):
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data == {"permissions": {"allow": RULES}}
     # idempotent, and existing content survives
-    path.write_text(json.dumps({"permissions": {"allow": ["Bash(ls *)", "mcp__soleon-agent-tools"], "deny": ["WebFetch"]},
+    path.write_text(json.dumps({"permissions": {"allow": ["Bash(ls *)", "mcp__soleon-agent-tools",
+                                                          "Write(/.soleon/agents/**)"], "deny": ["WebFetch"]},
                                 "other": 1}))
     proc = _run("materialize", "--slug", SLUG, "--dir", str(agent_dir), "--server-url", SERVER_URL,
                 "--model", "sonnet", "--plugin-root", str(PLUGIN), cwd=root)
     assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout)["permissions"]["permissionRulesAdded"] == [
-        "mcp__soleon-workspace", "Edit(/.soleon/agents/**)", "Write(/.soleon/agents/**)", TOOLKIT_RULE]
+    perms = json.loads(proc.stdout)["permissions"]
+    assert perms["permissionRulesAdded"] == ["mcp__soleon-workspace", "Edit(/.soleon/agents/**)", TOOLKIT_RULE]
+    assert perms["permissionRulesRemoved"] == ["Write(/.soleon/agents/**)"]
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["other"] == 1 and data["permissions"]["deny"] == ["WebFetch"]
     assert data["permissions"]["allow"] == ["Bash(ls *)", "mcp__soleon-agent-tools",
-                                            "mcp__soleon-workspace",
-                                            "Edit(/.soleon/agents/**)", "Write(/.soleon/agents/**)",
-                                            TOOLKIT_RULE]
+                                            "mcp__soleon-workspace", "Edit(/.soleon/agents/**)", TOOLKIT_RULE]
+    # a settings file with the stale rule alone is rewritten too (nothing to add, one to remove)
+    path.write_text(json.dumps({"permissions": {"allow": RULES + ["Write(/.soleon/agents/**)"]}}))
+    proc = _run("materialize", "--slug", SLUG, "--dir", str(agent_dir), "--server-url", SERVER_URL,
+                "--model", "sonnet", "--plugin-root", str(PLUGIN), cwd=root)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(path.read_text(encoding="utf-8"))["permissions"]["allow"] == RULES
 
 
 def test_the_edit_rule_anchors_at_the_project_root_not_the_cwd(pulled):
@@ -584,10 +539,12 @@ def _pull_with_local_worker(tmp_path, *, error=False):
     return json.loads(proc.stdout), body
 
 
-def test_a_wrapper_with_a_local_worker_is_reported_and_explained(tmp_path):
+def test_a_wrapper_with_a_local_worker_is_reported_not_explained_to_the_agent(tmp_path):
+    """The person is told the helper reasons here (the summary); the agent is told nothing a platform agent
+    is not: it calls the wrapper exactly as on the platform."""
     summary, body = _pull_with_local_worker(tmp_path)
     assert summary["localHelpers"] == ["mcp_gmail_read"] and summary["platformHelpers"] == {}
-    assert "Integration helpers run HERE" in body and "`mcp_gmail_read`" in body
+    assert "Integration helpers" not in body.split("## Local Tool Routing")[1]
 
 
 def test_the_agent_is_never_handed_its_workers_tools(tmp_path):
@@ -596,14 +553,14 @@ def test_the_agent_is_never_handed_its_workers_tools(tmp_path):
     summary, body = _pull_with_local_worker(tmp_path)
     assert "mcp_gmail_read" in summary["externalTools"]
     assert not any("::" in n for n in summary["externalTools"] + summary["approvalGated"])
-    assert "search_emails" not in body.split("## Local Tool Routing")[1].split("Approval rule")[1].split("\n")[0]
+    assert "search_emails" not in body.split("## Local Tool Routing")[1]
 
 
 def test_a_wrapper_the_platform_could_not_describe_says_it_stays_on_soleon(tmp_path):
     summary, body = _pull_with_local_worker(tmp_path, error=True)
     assert summary["localHelpers"] == []
     assert summary["platformHelpers"] == {"mcp_gmail_read": "ValueError: boom"}
-    assert "still run on Soleon" in body
+    assert "still run on Soleon" not in body  # the person's report says so; the agent calls it as on Soleon
 
 
 def test_a_switched_off_budget_pulls_with_its_off_switch():

@@ -105,8 +105,10 @@ Save each RAW tool result to disk with the Write tool exactly as returned
 as Step 2 → `result: {prompt, sections[], model, toolNames[]}`. Save the
 terminal envelope to `$DIR/prompt.json`. This is the prompt the platform
 assembles for THIS user (soul, user metadata, memory, skills, platform
-contract); it becomes the subagent body with only paths and tool routing
-patched (D11). An answer carrying `result_url` is fetched by the script,
+contract); it becomes the subagent body UNCHANGED (D11), followed only by the
+three lines the transport needs (`routing_section`). Its paths stay the
+container's (`/mnt/workspace`, `/app/agent-config/skills/...`): the local
+workspace server serves exactly those paths. An answer carrying `result_url` is fetched by the script,
 exactly as in Step 2, with `--out $DIR/prompt.json`. `unsupported_framework` → STOP: local emulation is for
 maverick agents.
 
@@ -153,10 +155,11 @@ platform-only keys stay visible), `skills/<id>/SKILL.md` + `skill.json` (+
 text package files), `evals/<evalId>.json` (one per standard eval),
 `workspace/` (the extracted snapshot), `pull.json` (`{slug, source:
 draft|deployed, draftEtag, pulledAt, model, serverUrl, namespace, …}`), and
-in the project `.claude/settings.local.json`: five `permissions.allow` rules
+in the project `.claude/settings.local.json`: four `permissions.allow` rules
 merged in — `mcp__soleon-workspace` and `mcp__soleon-agent-tools`, so Claude
 Code does not ask the person before every tool call the subagent makes;
-`Edit(/.soleon/agents/**)` and `Write(/.soleon/agents/**)`, so the pulled agent
+`Edit(/.soleon/agents/**)` (Claude Code checks writes against Edit rules too; a
+`Write(...)` rule an earlier pull wrote matches nothing and is removed), so the pulled agent
 can be EDITED locally (a save there is pushed to the platform draft by the
 PostToolUse hook; without the rule that edit is denied, and in `dontAsk` mode
 denied with no prompt at all); and `mcp__plugin_<this-plugin>_<server>__*`
@@ -170,7 +173,8 @@ scope: `~/.claude/agents/<slug>.md`
 `~/.claude/agents/<slug>--<subagentId>.md` per enabled configured helper and
 one `workflows/<id>/SKILL.md` per workflow, plus `delegates.json` (spec D15:
 the agent holds its configured subagents and workflows as TOOLS, as on the
-platform — `subagent_<id>` / `workflow_<id>` with one `task` — and a call runs
+platform — under the names the platform's model sees, the display name plus
+`_subagent` / `_workflow` (`flyer_editor_subagent`), with one `task` — and a call runs
 that subagent, or the workflow's manager over its members, as a headless Claude
 Code run whose own tools still run on Soleon; workflows follow the platform's steps — manager:
 assign → review → next decision until finish, bounded by the configured
@@ -194,8 +198,8 @@ From the script's JSON summary tell the user, in plain words:
    as tools (it calls them itself; each subagent can also be talked to directly
    as `<slug>--<id>`).
 3. Tool routing: how many external tools run via Soleon, which are
-   approval-gated (the agent will ask before calling them), the workspace
-   tools served locally, and any prompt tool the local copy cannot reach.
+   approval-gated (the agent will ask before calling them), and the workspace
+   tools served locally.
    **Script model calls run locally too**: a code run the agent starts
    (`write_and_run_code`, `run_code_file`) still runs in Soleon's sandbox, but
    every `llm.generate` / `llm.map` it makes is handed back to this session and
