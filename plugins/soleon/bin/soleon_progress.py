@@ -138,13 +138,17 @@ def stage_local_file(agent_dir: Path, turn: str, path: str, filename: Optional[s
     workspace (the platform's own `attach_file` decides); True with the
     platform's confirmation or error text otherwise."""
     workspace = (agent_dir / "workspace").resolve()
-    raw = Path(str(path or ""))
-    candidate = (raw if raw.is_absolute() else workspace / raw)
+    from soleon_workspace_mcp import _posix_absolute, container_alias
+    # The agent names its files by the platform's paths (/mnt/workspace/...), as on Soleon.
+    mapped = container_alias(str(path or ""), workspace)
+    raw = mapped if mapped is not None else Path(str(path or ""))
+    absolute = mapped is not None or _posix_absolute(str(path or ""))
+    candidate = (raw if absolute else workspace / raw)
     try:
         resolved = candidate.resolve()
         resolved.relative_to(workspace)
     except (OSError, ValueError):
-        if raw.is_absolute():
+        if absolute:
             return False, ""
         return True, ("Error: {} is outside the workspace — you can only attach files you created in "
                       "your workspace.".format(path))
