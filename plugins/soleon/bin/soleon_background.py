@@ -10,7 +10,9 @@ thread, and answers with the id. A tool server cannot speak to the model by
 itself, so a finished result rides on the agent's next tool call; the agent
 can also wait for one (``wait_for_background``), stop one
 (``stop_background``) or run any other tool the same way
-(``run_in_background``).
+(``run_in_background``). The three tools carry the platform's own
+descriptions, and every answer they give is worded as the platform's loop
+words it (`maverick/agent/background.py`).
 
 The agent cannot finish its run while a call is open: the server keeps the
 open calls in ``<agent dir>/.background-open.json`` and the SubagentStop hook
@@ -18,8 +20,14 @@ open calls in ``<agent dir>/.background-open.json`` and the SubagentStop hook
 server to cancel them (``.background-cancel``). Nothing outlives the server
 either: when it exits, every call still running is cancelled.
 
-Locally, "interrupt" ends a helper like "cancel": a headless Claude Code run
-has no way to hand back what it has so far.
+Two things the transport cannot carry. On the platform a finished call's
+result arrives as a call of its own tool with ``background_id``; a tool server
+cannot add a call to the model's step, so the result is attached to the
+agent's next tool result, under a line naming that call. And "interrupt" asks
+a platform helper to wrap up and report what it has; a headless Claude Code
+run cannot be asked that, so it gets the same 30 seconds to finish on its own
+and is then ended, reporting what the platform reports for a helper that had
+nothing: ``[<tool> was stopped and had nothing to report]``.
 """
 from __future__ import annotations
 
@@ -31,6 +39,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 LIMIT = 8
+#: How long ``interrupt`` lets a helper finish before it is ended (background.INTERRUPT_GRACE_S).
+INTERRUPT_GRACE_S = 30.0
 MAX_WAIT_S = 300.0
 WAIT_POLL_S = 2.0
 OPEN_FILE = ".background-open.json"
@@ -82,6 +92,8 @@ class Call:
         self.result: Optional[Dict[str, Any]] = None
         self.delivered = False
         self.stopped: Optional[str] = None
+        #: The call was ended (its process killed) rather than allowed to finish.
+        self.ended = False
         self.procs: List[Any] = []
 
     @property
@@ -93,8 +105,10 @@ class Call:
 
 
 class BackgroundCalls:
-    def __init__(self, agent_dir: Optional[str] = None, limit: int = LIMIT, watch: bool = True):
+    def __init__(self, agent_dir: Optional[str] = None, limit: int = LIMIT, watch: bool = True,
+                 grace_s: float = INTERRUPT_GRACE_S):
         self.agent_dir = Path(agent_dir) if agent_dir else None
+        self._grace_s = grace_s
         self._limit = limit
         self._places = threading.BoundedSemaphore(limit)
         self._cond = threading.Condition()
@@ -156,14 +170,17 @@ class BackgroundCalls:
             finally:
                 _local.call = None
             with self._cond:
+                if call.done:  # reported as stopped already (a stopped tool call); its late answer is dropped
+                    return
                 call.result = result
                 call.finished = time.monotonic()
                 if call.stopped == "cancel":
                     call.delivered = True
-                elif call.stopped == "interrupt":
-                    call.result = {"content": [{"type": "text", "text": (
-                        "[{} was stopped. A local helper cannot hand back what it had so far: call it again "
-                        "with a smaller task if you need part of it.]".format(name))}], "isError": True}
+                elif call.stopped == "interrupt" and call.ended and (result or {}).get("isError"):
+                    # (a helper that finished by itself as it was being ended keeps its answer)
+                    # Ended at the grace's end: what the platform reports for a helper with nothing to hand over.
+                    call.result = {"content": [{"type": "text", "text": "[{} was stopped and had nothing to report]".format(
+                        name)}]}
                 self._write_state()
                 self._cond.notify_all()
 
@@ -177,10 +194,10 @@ class BackgroundCalls:
         with self._cond:
             running = sum(1 for c in self._calls.values() if not c.done)
         waiting = running > self._limit
-        return ("Started in the background as {id}.{wait} Carry on with other work. Its result will arrive "
-                "with your next tool call after it finishes. Call {w} only when you have nothing else to do, "
-                "or {s} if you no longer need it.").format(
-            id=call.id, w=WAIT_TOOL, s=STOP_TOOL,
+        return ("Started in the background as {id}.{wait} Carry on with other work. Its result will arrive by "
+                "itself as a {name} call with background_id \"{id}\" after it finishes. Call {w} only when you have "
+                "nothing else to do, or {s} if you no longer need it.").format(
+            id=call.id, name=call.name, w=WAIT_TOOL, s=STOP_TOOL,
             wait=" {} calls are already running, so it starts when one of them finishes.".format(self._limit)
             if waiting else "")
 
@@ -204,12 +221,14 @@ class BackgroundCalls:
 
     @staticmethod
     def delivery(calls: List[Call]) -> List[Dict[str, Any]]:
-        """Content parts that carry finished calls' results on a tool result."""
+        """Content parts that carry finished calls' results on a tool result. On
+        the platform each arrives as a call of its own tool with
+        ``{"background_id": id}``; the line before each result names that call."""
         parts: List[Dict[str, Any]] = []
         for c in calls:
             result = c.result or {"content": [{"type": "text", "text": "(no result)"}]}
-            parts.append({"type": "text", "text": "\n\n[Background call {} ({}) finished after {}{}. Its result:]".format(
-                c.id, c.name, _duration(c.seconds()), " and failed" if result.get("isError") else "")})
+            parts.append({"type": "text", "text": "\n\n[{}(background_id=\"{}\") — the result of background call {}:]".format(
+                c.name, c.id, c.id)})
             parts.extend(result.get("content") or [{"type": "text", "text": "(empty)"}])
         return parts
 
@@ -238,7 +257,9 @@ class BackgroundCalls:
                     return "Still running after {}: {}. Carry on, wait again, or call {}.".format(
                         _duration(limit), self.describe(running), STOP_TOOL)
                 self._cond.wait(timeout=min(WAIT_POLL_S, left))
-        return "Finished. The results follow."
+            done = [c for c in (watched or self._calls.values()) if c.done and not c.delivered]
+        return ("Finished: {}. Each result follows as a call of its tool.".format(", ".join(c.id for c in done))
+                if done else "Finished; the results were already given to you.")
 
     def stop(self, call_id: str, mode: str) -> str:
         with self._cond:
@@ -256,15 +277,36 @@ class BackgroundCalls:
             call.stopped = mode
             if mode == "cancel":
                 call.delivered = True
-            procs = list(call.procs)
+                call.ended = True
             self._write_state()
-        for proc in procs:
-            _kill(proc)
         if mode == "cancel":
+            self._end(call)
             return "{} ({}) is cancelled. Nothing comes back from it.".format(call_id, call.name)
-        with self._cond:
-            self._cond.wait_for(lambda: call.done, timeout=10)
-        return "{} ({}) is stopped; what it says follows.".format(call_id, call.name)
+        if call.procs:
+            # A helper: the platform asks it to wrap up and waits up to 30 s. A headless run cannot be asked,
+            # so it gets the same time to finish by itself.
+            with self._cond:
+                self._cond.wait_for(lambda: call.done, timeout=self._grace_s)
+        if not call.done:
+            with self._cond:
+                call.ended = True
+            self._end(call)
+            if not call.procs:
+                # A tool call in a thread cannot be ended: it is reported as stopped now, and what it
+                # answers later is dropped.
+                with self._cond:
+                    call.result = {"content": [{"type": "text", "text": "[{} was stopped and had nothing to "
+                                                                        "report]".format(call.name)}]}
+                    call.finished = time.monotonic()
+                    self._write_state()
+                    self._cond.notify_all()
+            with self._cond:
+                self._cond.wait_for(lambda: call.done, timeout=10)
+        return "{} ({}) is stopped. What it had so far follows as a call of its tool.".format(call_id, call.name)
+
+    def _end(self, call: Call) -> None:
+        for proc in list(call.procs):
+            _kill(proc)
 
     def cancel_all(self) -> None:
         with self._cond:
@@ -326,37 +368,42 @@ def hold_answer(agent_dir: Path) -> Optional[str]:
     listed = ", ".join("{} ({}, {})".format(c.get("id"), c.get("name"), "finished" if c.get("done") else
                                              "running for " + _duration(c.get("seconds") or 0))
                        for c in open_calls)
-    return ("Your answer was NOT sent: these background calls have not given you their results yet: {}. "
+    return ("[Background calls] Your answer was NOT sent: these background calls have not given you their results yet: {}. "
             "Call {} to get them, or {} for any you no longer need, then write your answer again.").format(
         listed, WAIT_TOOL, STOP_TOOL)
 
 
 # ── the three tools the model sees ───────────────────────────────────────
+# The platform's own definitions (maverick/agent/background.py), used when the
+# pull carries no ``agentTools`` (an older server); the agent's server prefers
+# the pulled ones (soleon_platform_offer.loop_tool).
 
 TOOLS = [
     {"name": WAIT_TOOL, "description": (
-        "Wait for background calls to finish. Use it only when you have no other work to do. With no ids, it "
-        "returns as soon as any background call finishes; with ids, when all of them have finished. It waits "
-        "at most 5 minutes. The finished calls' results come with its answer."),
+        "Wait for background calls to finish. Use it only when you have no other work to do. "
+        "With no ids, it returns as soon as any background call finishes; with ids, when all of "
+        "them have finished. It waits at most 5 minutes, and returns early if the "
+        "person sends a new message. Each finished call's result then arrives as a call of its own "
+        "tool with a background_id."),
      "inputSchema": {"type": "object", "properties": {
          "ids": {"type": "array", "items": {"type": "string"},
                  "description": "The background ids to wait for, e.g. [\"bg_1\"]. Leave out to wait for the next one."},
          "timeout_s": {"type": "number", "description": "At most this many seconds (up to 300)."}}}},
     {"name": STOP_TOOL, "description": (
-        "Stop a background call you no longer need. mode \"cancel\" ends it and nothing comes back. In a local "
-        "run \"interrupt\" also ends it: a local helper cannot hand back what it had so far."),
+        "Stop a background call you no longer need. mode \"cancel\" ends it and nothing comes back. "
+        "mode \"interrupt\" tells a helper or workflow to finish now and returns what it has so far "
+        "(it gets 30 seconds); any other tool is simply ended."),
      "inputSchema": {"type": "object", "properties": {
          "id": {"type": "string", "description": "The background id, e.g. \"bg_2\"."},
          "mode": {"type": "string", "enum": ["cancel", "interrupt"]}}, "required": ["id", "mode"]}},
     {"name": RUN_TOOL, "description": (
-        "Run one of your other tools in the background, so you can keep working while it runs. Use it for a call "
-        "you expect to be slow whose result you do not need for your very next step. It answers at once with a "
-        "background id; the result comes with a later tool call. Helpers and workflows always run in the "
+        "Run one of your other tools in the background, so you can keep working while it runs. "
+        "Use it for a call you expect to be slow (long code runs, big exports, slow servers) whose "
+        "result you do not need for your very next step. It answers at once with a background id; "
+        "the result arrives by itself after it finishes. Helpers and workflows always run in the "
         "background already, so do not use this for them."),
      "inputSchema": {"type": "object", "properties": {
-         "tool": {"type": "string", "description": (
-             "The tool's name, exactly as you would call it (with or without its mcp__soleon-agent-tools__ "
-             "prefix).")},
+         "tool": {"type": "string", "description": "The tool's name, exactly as you would call it."},
          "arguments": {"type": "object", "description": "The tool's arguments."}},
          "required": ["tool", "arguments"]}},
 ]

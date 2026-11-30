@@ -77,6 +77,8 @@ STDLIB_OK = {
     "contextlib", "fcntl", "msvcrt", "shlex",
     # the slow-call stack dump in bin/soleon_agent_tools_mcp.py
     "faulthandler",
+    # the "Sent at:" line in the agent's own time zone (bin/soleon_turn_hooks.py; stdlib since 3.9)
+    "zoneinfo",
     # bin/soleon_activity.py writes a local run's live activity feed in order,
     # and strips format characters from a detail
     "queue", "unicodedata",
