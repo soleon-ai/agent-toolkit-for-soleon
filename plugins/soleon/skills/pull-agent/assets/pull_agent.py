@@ -825,9 +825,34 @@ def materialize(args: argparse.Namespace) -> int:
     # (Flyer Builder 2026-11-29: Swift's "single direct pass" made the platform
     # build whole pages; the local copy never saw it, and its waits did not
     # predict the platform's). An older server sends none.
+    #
+    # When the server answers each turn's start (get_agent_turn_start, read in
+    # .pull/platform.json), the note is the TURN's, as on the platform, where a
+    # turn's controls follow its own request's effort: the SubagentStart hook
+    # adds it with the turn's [Turn start] note (soleon_turn_hooks.py), so it is
+    # not fixed in the prompt here. Otherwise the default-effort note stays.
     turn_note = str(prompt_result.get("turnControlsNote") or "").strip()
-    if turn_note:
+    platform = _load_optional(doc, pull_dir / offer.PLATFORM_FILE)
+    platform = platform if isinstance(platform, dict) else {}
+    controls_per_turn = bool(platform.get("turnStart")) and bool(turn_note)
+    if turn_note and not controls_per_turn:
         body = body.rstrip("\n") + "\n\n" + turn_note + "\n"
+    channel = str(getattr(args, "channel", None) or "")
+    if channel and channel not in offer.CHANNEL_TYPES:
+        raise SystemExit("--channel must be one of {} (got {!r})".format(", ".join(offer.CHANNEL_TYPES), channel))
+    warnings: List[str] = []
+    if channel and platform.get("promptChannel") is False:
+        warnings.append(
+            "The server cannot build the prompt for the {} channel yet (get_agent_system_prompt takes no channel), "
+            "so the local prompt is the local channel's: its invocation context, output-format section and memory "
+            "differ from a person's {} turn.".format(channel, channel))
+    if platform and not platform.get("turnStart"):
+        warnings.append(
+            "The server does not answer a turn's start yet (no get_agent_turn_start), so local runs miss the "
+            "platform's per-turn [Turn start] note and each turn's own Turn Controls (the default-effort ones "
+            "are in the prompt).")
+    if prompt_result.get("memoryUnavailable"):
+        warnings.append(str(prompt_result["memoryUnavailable"]))
 
     pulled_at = _now_iso()
     # The platform sends the model a thinking level per turn (the `thinking`
@@ -930,6 +955,10 @@ def materialize(args: argparse.Namespace) -> int:
         "namespace": namespace,
         "pluginRoot": str(plugin_root),
         "subagentFile": str(main_path),
+        # The channel this local run emulates: its prompt was built for it, and every turn start asks for it.
+        "channel": channel or None,
+        # True: the prompt holds no Turn Controls note; each turn's comes with its start (soleon_turn_hooks).
+        "turnControlsPerTurn": controls_per_turn,
     }
     doc.save_pull(agent_dir, pull)
 
@@ -941,7 +970,12 @@ def materialize(args: argparse.Namespace) -> int:
         # The Turn Controls note the platform adds to every turn, now in the
         # local agent; null when the server is too old to send it.
         "turnControls": prompt_result.get("turnControls") if turn_note else None,
+        "turnControlsPerTurn": controls_per_turn,
         "thinking": prompt_result.get("thinking") or None,
+        "channel": channel or None,
+        "memoryUnavailable": prompt_result.get("memoryUnavailable") or None,
+        # Said in the pull report, never left out: what this local run cannot get from this server.
+        "warnings": warnings,
         "subagentFile": str(main_path), "helpers": [str(p) for p in helper_paths],
         "workflows": [str(p) for p in workflow_paths],
         "skills": skill_ids, "evals": eval_files, "workspaceFiles": ws_files,
@@ -1116,6 +1150,63 @@ def not_emulated(config: Dict[str, Any], document: Dict[str, Any]) -> Dict[str, 
 # other subcommands
 # ---------------------------------------------------------------------------
 
+#: soleon_platform_offer.CHANNEL_TYPES (argparse needs them before bin/ is on sys.path).
+_CHANNEL_CHOICES = ("slack", "talkjs", "soleon", "lemlist", "api")
+
+
+def channel_decision(bound: List[str], named: Optional[str], recorded: Optional[str]) -> Dict[str, Any]:
+    """The channel a local run emulates, or a question when there is no clear
+    default. The channel someone named wins (the person, or an app that drives
+    the pull for its own channel); then the one an earlier pull of this agent
+    recorded; then the agent's only bound channel type. Several bound types, or
+    none, is a choice only the person can make, never one made silently."""
+    if named:
+        if named not in _CHANNEL_CHOICES:
+            raise SystemExit("--channel must be one of {} (got {!r})".format(", ".join(_CHANNEL_CHOICES), named))
+        return {"channel": named, "ask": False, "choices": list(_CHANNEL_CHOICES), "bound": bound,
+                "reason": "named for this pull"}
+    if recorded in _CHANNEL_CHOICES:
+        return {"channel": recorded, "ask": False, "choices": list(_CHANNEL_CHOICES), "bound": bound,
+                "reason": "the channel the earlier pull of this agent emulated"}
+    if len(bound) == 1:
+        return {"channel": bound[0], "ask": False, "choices": list(_CHANNEL_CHOICES), "bound": bound,
+                "reason": "the only channel type the agent is bound to on dev"}
+    return {"channel": None, "ask": True, "choices": bound or list(_CHANNEL_CHOICES), "bound": bound,
+            "reason": ("the agent is bound to {} on dev".format(", ".join(bound)) if bound
+                       else "the agent is bound to no channel on dev")}
+
+
+def default_channel(args: argparse.Namespace) -> int:
+    plugin_root = _plugin_root(getattr(args, "plugin_root", None))
+    doc = _import_document_module(plugin_root)
+    import soleon_platform_offer as offer
+    agent_dir = Path(args.dir)
+    bound = offer.bound_channel_types(_load_optional(doc, agent_dir / doc.PULL_DIR / "channels.json"))
+    recorded = None
+    try:
+        recorded = doc.load_pull(agent_dir).get("channel")
+    except (OSError, ValueError):
+        recorded = None
+    print(json.dumps(channel_decision(bound, args.channel, recorded)))
+    return 0
+
+
+def platform_check(args: argparse.Namespace) -> int:
+    """What the server the pull reads from can do for a local run (the prompt
+    for a channel; a turn's start), saved to .pull/platform.json for
+    materialize and printed."""
+    plugin_root = _plugin_root(args.plugin_root)
+    doc = _import_document_module(plugin_root)
+    import soleon_platform_offer as offer
+    from soleon_mcp_client import SoleonMcpClient
+    result = offer.support(SoleonMcpClient(args.server_url).list_tools())
+    pull_dir = Path(args.dir) / doc.PULL_DIR
+    pull_dir.mkdir(parents=True, exist_ok=True)
+    doc.dump_json(pull_dir / offer.PLATFORM_FILE, result)
+    print(json.dumps(result))
+    return 0
+
+
 def default_model(args: argparse.Namespace) -> int:
     plugin_root = _plugin_root(args.plugin_root)
     doc = _import_document_module(plugin_root)
@@ -1211,9 +1302,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     m.add_argument("--agents-dir", default=None,
                    help="where the subagent files go (default ~/.claude/agents — user scope, see materialize())")
     m.add_argument("--plugin-root", default=None)
+    m.add_argument("--channel", default=None, choices=list(_CHANNEL_CHOICES),
+                   help="the channel this local run emulates (the prompt was built for it)")
     m.add_argument("--keep-workspace", action="store_true",
                    help="leave workspace/ as it is (a refresh over an existing pull)")
     m.set_defaults(fn=materialize)
+    c = sub.add_parser("default-channel")
+    c.add_argument("--dir", required=True)
+    c.add_argument("--channel", default=None, help="the channel the person or the app driving the pull named")
+    c.set_defaults(fn=default_channel)
+    pc = sub.add_parser("platform-check")
+    pc.add_argument("--dir", required=True)
+    pc.add_argument("--server-url", required=True)
+    pc.add_argument("--plugin-root", default=None)
+    pc.set_defaults(fn=platform_check)
     d = sub.add_parser("default-model")
     d.add_argument("--dir", required=True)
     d.add_argument("--plugin-root", default=None)

@@ -56,7 +56,7 @@ Save each RAW tool result to disk with the Write tool exactly as returned
    the local copy with the platform state (local unsaved edits are lost;
    saved ones are already on the draft) and continue only on a clear yes.
 
-### Step 1 — Read the agent (three reads, no polling)
+### Step 1 — Read the agent (four reads, no polling)
 1. `get_agent_draft(slug, app_env="dev")` → save to `$DIR/.pull/draft.json`.
    The answer is `{agent: <flat editor document>, hasDraft, draftEtag?}`;
    when `hasDraft` is false the document IS the published dev state rendered
@@ -72,6 +72,9 @@ Save each RAW tool result to disk with the Write tool exactly as returned
    source of their text. Materialize stops, naming the files, when a text file
    has no text anywhere; a server that refuses `"files"` predates it and needs
    the platform update first.
+4. `get_agent_channels(slug, app_env="dev")` → `$DIR/.pull/channels.json` (the
+   channels the agent is bound to on dev; Step 3 picks the one this local run
+   emulates).
 
 ### Step 2 — Registered tools (materializes the draft; may be slow)
 1. `sync_draft_test_chat(slug, app_env="dev")` — stages the draft (or the
@@ -100,8 +103,26 @@ Save each RAW tool result to disk with the Write tool exactly as returned
      `$DIR/tools.json`. Each tool: `{name, description, inputSchema, approval,
      kind: "external"|"workspace", subagentPair, serverId, serverName, upstreamTool}`.
 
-### Step 3 — Assembled system prompt
-`get_agent_system_prompt(slug, app_env="dev")` — same pending/poll protocol
+### Step 3 — The channel, then the assembled system prompt
+A person's turn on Soleon comes in on a channel (Slack, TalkJS, Soleon chat,
+lemlist, the API), and the prompt the agent gets depends on it: the invocation
+context, the channel's output-format section, the agent's memory. A local run
+emulates ONE of them.
+1. `python3 "$PLUGIN/bin/soleon_newest.py" $ASSETS/pull_agent.py default-channel --dir $DIR`
+   (add `--channel <c>` when the person, or the app driving the pull, named
+   one) → `{channel, ask, choices, bound, reason}`. **`ask` decides**: when it
+   is true there is no clear default (the agent is bound to several channel
+   types, or none), so ask the person which channel this local run emulates,
+   offering `choices` and saying which ones the agent is bound to (`bound`).
+   Never pick one silently. When it is false use `channel` and say why in the
+   report (`reason`).
+2. `python3 "$PLUGIN/bin/soleon_newest.py" $ASSETS/pull_agent.py platform-check --dir $DIR --server-url "$SOLEON_MCP_URL"`
+   → `{promptChannel, turnStart}` (also saved to `$DIR/.pull/platform.json`):
+   whether this server builds the prompt for a channel and answers each turn's
+   start (`get_agent_turn_start`).
+3. `get_agent_system_prompt(slug, app_env="dev", channel=<channel>)` — pass
+   `channel` only when `promptChannel` is true (an older server has no such
+   parameter; materialize then says the prompt is the local channel's). Same pending/poll protocol
 as Step 2 → `result: {prompt, sections[], model, toolNames[]}`. Save the
 terminal envelope to `$DIR/prompt.json`. This is the prompt the platform
 assembles for THIS user (soul, user metadata, memory, skills, platform
@@ -146,7 +167,7 @@ Only the aliases in `choices` are valid answers.
 ### Step 6 — Materialize
 ```
 python3 "$PLUGIN/bin/soleon_newest.py" $ASSETS/pull_agent.py materialize --slug <slug> --dir <abs $DIR> \
-  --server-url "$SOLEON_MCP_URL" --model <chosen> --plugin-root "$PLUGIN"
+  --server-url "$SOLEON_MCP_URL" --model <chosen> --plugin-root "$PLUGIN" --channel <channel from Step 3>
 ```
 Writes, under `$DIR`: `SOUL.md` (draft soul), `config.json` (the nested
 config.json a deploy of the draft would ship — the document's flat fields
@@ -193,6 +214,14 @@ From the script's JSON summary tell the user, in plain words:
    words) and runs at the platform's thinking level (`thinking`). When
    `turnControls` is null the server is too old to send them: say local runs
    then miss those instructions and may behave differently from the platform.
+   Name the channel the local run emulates (`channel`) and why. When
+   `memoryUnavailable` is set, say it: a person's turn on that channel carries
+   the agent's memory and this local copy's prompt shows none. Say every line
+   of `warnings` (what this server cannot give a local run yet, such as the
+   per-turn `[Turn start]` note). When `turnControlsPerTurn` is true, each local
+   turn starts as a platform turn does: its own Turn Controls and `[Turn start]`
+   note come from `get_agent_turn_start`, and anything a turn cannot get is
+   shown to the person when it starts.
 2. The files: the subagent path, `$DIR`, skill and eval counts, workspace
    file count, and the configured subagents and workflows the agent now holds
    as tools (it calls them itself; each subagent can also be talked to directly

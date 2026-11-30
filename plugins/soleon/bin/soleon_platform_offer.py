@@ -257,3 +257,45 @@ def mark_approval_pending(agent_dir: Optional[str], pending: bool, tool: str = "
             os.remove(path)
     except OSError:
         pass
+
+
+# ---------------------------------------------------------------------------
+# The channel a local run emulates, and what the server can build for it
+# ---------------------------------------------------------------------------
+
+#: The platform's channel types (shared_keys._CHANNEL_TYPES): the channels a
+#: local run can emulate, so its prompt and its turn starts are that channel's.
+CHANNEL_TYPES = ("slack", "talkjs", "soleon", "lemlist", "api")
+#: The per-turn read: what the agent's loop adds at the start of a turn.
+TURN_START_TOOL = "get_agent_turn_start"
+PROMPT_TOOL = "get_agent_system_prompt"
+#: Where the pull keeps what the server it pulled from can do (support()).
+PLATFORM_FILE = "platform.json"
+
+
+def support(tools: List[Dict[str, Any]]) -> Dict[str, bool]:
+    """What the server's tool list can do for a local run: build the prompt
+    for a channel (get_agent_system_prompt takes ``channel``) and answer a
+    turn's start (get_agent_turn_start)."""
+    by_name = {t.get("name"): t for t in tools if isinstance(t, dict)}
+    prompt = by_name.get(PROMPT_TOOL) or {}
+    props = (prompt.get("inputSchema") or {}).get("properties") if isinstance(prompt.get("inputSchema"), dict) else None
+    return {"promptChannel": isinstance(props, dict) and "channel" in props,
+            "turnStart": TURN_START_TOOL in by_name}
+
+
+def bound_channel_types(channels_answer: Any) -> List[str]:
+    """The channel types an agent is bound to on dev, from a get_agent_channels
+    answer: each resolved instance's type, plus a built-in channel named by its
+    type (``soleon``), in the platform's order."""
+    body = channels_answer.get("body", channels_answer) if isinstance(channels_answer, dict) else None
+    if not isinstance(body, dict):
+        return []
+    found = set()
+    for entry in body.get("channelsResolved") or []:
+        if isinstance(entry, dict) and entry.get("type") in CHANNEL_TYPES:
+            found.add(entry["type"])
+    for entry in body.get("channels") or []:
+        if isinstance(entry, str) and entry in CHANNEL_TYPES:
+            found.add(entry)
+    return [c for c in CHANNEL_TYPES if c in found]

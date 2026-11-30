@@ -137,10 +137,10 @@ class RefreshError(Exception):
     pass
 
 
-def _terminal(client, slug: str, app_env: str, name: str) -> Dict[str, Any]:
+def _terminal(client, slug: str, app_env: str, name: str, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """A local-control read followed to its terminal envelope; raises on
     `state: error` or a platform error so the caller keeps the old file."""
-    envelope = client.call_tool(name, {"slug": slug, "app_env": app_env})
+    envelope = client.call_tool(name, dict({"slug": slug, "app_env": app_env}, **(extra or {})))
     if is_platform_error(envelope):
         raise RefreshError("{}: {}".format(name, describe_error(envelope)))
     envelope = await_control(client, slug, envelope, app_env=app_env)
@@ -176,6 +176,9 @@ def _materialize(agent_dir: Path, pull: Dict[str, Any], plugin_root: Path, runne
     cmd = [sys.executable, str(plugin_root / "skills" / "pull-agent" / "assets" / "pull_agent.py"), "materialize",
            "--slug", slug, "--dir", str(agent_dir), "--server-url", server_url, "--model", model,
            "--plugin-root", str(plugin_root), "--keep-workspace"]
+    if pull.get("channel"):
+        # The channel the pull emulates stays the one the person chose.
+        cmd += ["--channel", str(pull["channel"])]
     proc = runner(cmd, capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
     if proc.returncode != 0:
         raise RefreshError("materialize failed: {}".format((proc.stderr or proc.stdout or "").strip()[-800:]))
@@ -265,10 +268,22 @@ def refresh(agent_dir: Path, pull: Dict[str, Any], draft_raw: Dict[str, Any], cl
     if is_platform_error(sync_env):
         raise RefreshError("sync_draft_test_chat: {}".format(describe_error(sync_env)))
     tools_env = _terminal(client, slug, app_env, "list_agent_tools")
-    prompt_env = _terminal(client, slug, app_env, "get_agent_system_prompt")
+    # What this server can build for the emulated channel, read again each refresh: a server updated since the
+    # pull starts building the channel's prompt and answering turn starts without a re-pull.
+    import soleon_platform_offer as offer
+    lister = getattr(client, "list_tools", None)  # a client that cannot list leaves the support unread
+    try:
+        support: Optional[Dict[str, bool]] = offer.support(lister()) if lister else None
+    except SoleonClientError:
+        support = None  # unread: the pull's earlier record stands, and materialize says what it holds
+    channel = str(pull.get("channel") or "")
+    prompt_env = _terminal(client, slug, app_env, "get_agent_system_prompt",
+                           {"channel": channel} if channel and support and support["promptChannel"] else None)
 
     pull_dir = agent_dir / doc.PULL_DIR
     pull_dir.mkdir(parents=True, exist_ok=True)
+    if support is not None:
+        doc.dump_json(pull_dir / offer.PLATFORM_FILE, support)
     doc.dump_json(pull_dir / doc.DRAFT_SNAPSHOT, draft_raw)
     doc.dump_json(pull_dir / "config.json", config_env)
     doc.dump_json(pull_dir / "skills.json", skills_env)
@@ -323,9 +338,10 @@ def check_agent(agent_dir: Path, client_factory=SoleonMcpClient, runner=subproce
     except (RefreshError, SoleonClientError, subprocess.TimeoutExpired) as exc:
         return ("Soleon: {} is out of date ({} → {}) but the refresh failed ({}); the local copy is unchanged, so a run "
                 "NOW would use the old rules.").format(display, local, remote, exc)
-    return ("Soleon: {} was out of date ({} → {}); the local copy was refreshed — SOUL.md, config.json, "
-            "{} skill(s), {} eval(s), the system prompt and the subagent definition. workspace/ untouched."
-            ).format(display, local, remote, len(summary.get("skills") or []), len(summary.get("evals") or []))
+    return _joined("Soleon: {} was out of date ({} → {}); the local copy was refreshed — SOUL.md, config.json, "
+                   "{} skill(s), {} eval(s), the system prompt and the subagent definition. workspace/ untouched."
+                   .format(display, local, remote, len(summary.get("skills") or []), len(summary.get("evals") or [])),
+                   *(str(w) for w in summary.get("warnings") or []))
 
 
 def _joined(*messages: Optional[str]) -> str:
