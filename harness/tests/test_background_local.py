@@ -46,7 +46,7 @@ class _Proc:
         self.killed = True
 
 
-def _server(tmp_path, *, gate=None, started=None, tools=()):
+def _server(tmp_path, *, gate=None, started=None, tools=(), grace_s=0.2):
     (tmp_path / "config.json").write_text(json.dumps({"loop": {"tokenBudgetEnabled": False}}))
     (tmp_path / "delegates.json").write_text(json.dumps({"schemaVersion": 1, "delegates": DELEGATES}))
     gate = gate or threading.Event()
@@ -55,7 +55,7 @@ def _server(tmp_path, *, gate=None, started=None, tools=()):
         delegates=shim.load_delegates(str(tmp_path)), slug=SLUG, tools_path=str(tmp_path / "tools.json"),
         server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet", binary="/opt/claude",
         popen=lambda cmd, **kw: _Proc(gate, started))
-    background = bgm.BackgroundCalls(str(tmp_path))
+    background = bgm.BackgroundCalls(str(tmp_path), grace_s=grace_s)
     server = shim.AgentToolsServer(SLUG, list(tools), client=None, delegate_runner=runner,
                                    delegate_ids=["subagent_research"], background=background,
                                    agent_dir=str(tmp_path))
@@ -76,7 +76,11 @@ def _until(cond, timeout=5):
 def test_a_helper_answers_at_once_and_its_result_rides_on_the_next_tool_call(tmp_path):
     server, bg, gate, started = _server(tmp_path)
     out = server.call("subagent_research", {"task": "find sources"})
-    assert _text(out).startswith("Started in the background as bg_1")
+    # The platform loop's own words (maverick/agent/background.py started_text).
+    assert _text(out) == ("Started in the background as bg_1. Carry on with other work. Its result will arrive by "
+                          "itself as a subagent_research call with background_id \"bg_1\" after it finishes. Call "
+                          "wait_for_background only when you have nothing else to do, or stop_background if you no "
+                          "longer need it.")
     assert _until(lambda: len(started) == 1)
     # The agent keeps working: another call answers while the helper runs.
     busy = server.call(bgm.WAIT_TOOL, {"timeout_s": 0.05})
@@ -84,7 +88,9 @@ def test_a_helper_answers_at_once_and_its_result_rides_on_the_next_tool_call(tmp
     gate.set()
     assert _until(lambda: bg._calls["bg_1"].done)
     after = server.call(bgm.WAIT_TOOL, {})
-    assert "[Background call bg_1 (subagent_research) finished" in _text(after)
+    assert _text(after).startswith("Finished: bg_1. Each result follows as a call of its tool.")
+    # The result is labelled as the call the platform would have added to the step.
+    assert '[subagent_research(background_id="bg_1") — the result of background call bg_1:]' in _text(after)
     assert "3 checked sources" in _text(after)
     bg.close()
 
@@ -109,13 +115,50 @@ def test_cancel_ends_the_helper_process_and_nothing_comes_back(tmp_path):
     bg.close()
 
 
-def test_interrupt_ends_a_local_helper_and_says_so(tmp_path):
+def test_interrupt_gives_a_helper_its_grace_then_reports_it_had_nothing(tmp_path):
+    """The platform asks a helper to wrap up and waits up to 30 s; a headless run cannot be asked, so it gets
+    the same time to finish by itself, and is then ended with the platform's answer for a helper that had
+    nothing to hand over."""
     server, bg, gate, started = _server(tmp_path)
     server.call("subagent_research", {"task": "x"})
     assert _until(lambda: len(started) == 1)
     out = server.call(bgm.STOP_TOOL, {"id": "bg_1", "mode": "interrupt"})
     assert started[0].killed
-    assert "cannot hand back what it had so far" in _text(out)
+    # What it had follows at once, on this very answer (the step's delivery).
+    assert _text(out).startswith(
+        "bg_1 (subagent_research) is stopped. What it had so far follows as a call of its tool.")
+    assert "[subagent_research was stopped and had nothing to report]" in _text(out)
+    bg.close()
+
+
+def test_interrupt_keeps_what_a_helper_finishing_within_its_grace_returns(tmp_path):
+    server, bg, gate, started = _server(tmp_path, grace_s=5)
+    server.call("subagent_research", {"task": "x"})
+    assert _until(lambda: len(started) == 1)
+    threading.Timer(0.1, gate.set).start()
+    out = server.call(bgm.STOP_TOOL, {"id": "bg_1", "mode": "interrupt"})
+    assert not started[0].killed and "is stopped" in _text(out)
+    assert "3 checked sources" in _text(out) and "nothing to report" not in _text(out)
+    bg.close()
+
+
+def test_the_background_tools_carry_the_platforms_definitions():
+    """maverick/agent/background.py, word for word (a pull's agentTools carries the same)."""
+    by = {t["name"]: t for t in bgm.TOOLS}
+    assert by[bgm.WAIT_TOOL]["description"].endswith(
+        "It waits at most 5 minutes, and returns early if the person sends a new message. Each finished "
+        "call's result then arrives as a call of its own tool with a background_id.")
+    assert "(it gets 30 seconds); any other tool is simply ended." in by[bgm.STOP_TOOL]["description"]
+    assert "the result arrives by itself after it finishes" in by[bgm.RUN_TOOL]["description"]
+    assert by[bgm.RUN_TOOL]["inputSchema"]["properties"]["tool"]["description"] == \
+        "The tool's name, exactly as you would call it."
+
+
+def test_a_call_copying_the_delivery_shape_gets_the_platforms_answer(tmp_path):
+    server, bg, _, _ = _server(tmp_path)
+    out = server.call("subagent_research", {"background_id": "bg_1"})
+    assert out.get("isError") and _text(out) == (
+        "Error: a background call's result arrives by itself. To wait for bg_1, call wait_for_background.")
     bg.close()
 
 
@@ -171,7 +214,8 @@ def test_the_stop_hook_holds_the_answer_twice_then_asks_for_a_cancel(tmp_path):
     (tmp_path / bgm.OPEN_FILE).write_text(json.dumps({"open": [{"id": "bg_1", "name": "subagent_research",
                                                                  "done": False, "seconds": 12}]}))
     first = bgm.hold_answer(tmp_path)
-    assert first and "bg_1 (subagent_research, running for 12 s)" in first
+    assert first and first.startswith("[Background calls] Your answer was NOT sent: ")
+    assert "bg_1 (subagent_research, running for 12 s)" in first
     assert bgm.hold_answer(tmp_path)
     assert bgm.hold_answer(tmp_path) is None
     assert (tmp_path / bgm.CANCEL_FILE).exists()
