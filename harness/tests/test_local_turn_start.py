@@ -284,3 +284,92 @@ def test_the_hooks_wire_the_capture_and_give_the_start_time_to_ask():
     captures = [e for e in pre if "soleon_turn_hooks.py\" capture" in e["hooks"][0]["command"]]
     assert sorted(e["matcher"] for e in captures) == ["Agent|Task", "SendMessage"]
     assert data["hooks"]["SubagentStart"][0]["hooks"][0]["timeout"] >= 120
+
+
+# ---------------------------------------------------------------------------
+# Review fixes
+# ---------------------------------------------------------------------------
+
+def _transcript(path, *texts):
+    rows = [{"message": {"role": role, "content": text}} for role, text in texts]
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    return path
+
+
+def test_two_runs_started_at_once_each_send_their_own_request(tmp_path):
+    """Claude Code writes a spawn's prompt to the run's own transcript before SubagentStart: that wins over the
+    one capture file per agent, which the second spawn overwrote."""
+    _pulled(tmp_path)
+    for text in ("REQUEST A", "REQUEST B"):
+        hooks.capture({"tool_name": "Agent", "cwd": str(tmp_path),
+                       "tool_input": {"subagent_type": SLUG, "prompt": text}}, now=lambda: NOW - 5)
+    sent = []
+    for agent_id, text in (("aA", "REQUEST A"), ("aB", "REQUEST B")):
+        client = _Client(dict(RESULT))
+        _start(tmp_path, client, request=None, agent_id=agent_id,
+               transcript=_transcript(tmp_path / (agent_id + ".jsonl"), ("user", text)))
+        sent.append((client.calls[0][1]["request"], client.calls[0][1]["history"]))
+    assert sent == [("REQUEST A", []), ("REQUEST B", [])]
+
+
+def test_a_message_to_a_running_agent_never_becomes_a_later_runs_request(tmp_path):
+    _pulled(tmp_path)
+    hooks.capture({"tool_name": "SendMessage", "cwd": str(tmp_path),
+                   "tool_input": {"to": SLUG, "message": "OLD MID-RUN MSG"}}, now=lambda: NOW - 60)
+    client = _Client(dict(RESULT))
+    _start(tmp_path, client, request=None, agent_id="aNew",
+           transcript=_transcript(tmp_path / "aNew.jsonl", ("user", "NEW PROMPT")))
+    assert client.calls[0][1]["request"] == "NEW PROMPT" and client.calls[0][1]["history"] == []
+
+
+def test_a_slow_platform_is_bounded_and_the_default_controls_still_reach_the_agent(tmp_path, monkeypatch):
+    import threading
+    _pulled(tmp_path)
+    gate = threading.Event()
+
+    class _Slow(_Client):
+        def call_tool(self, name, args):
+            gate.wait(5)
+            return {"state": "done", "result": dict(RESULT)}
+    monkeypatch.setattr(hooks, "TURN_START_WAIT_S", 0.2)
+    out = _start(tmp_path, _Slow())
+    gate.set()
+    assert "did not answer this turn's start within" in out["systemMessage"]
+    assert DEFAULT_NOTE in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_an_unexpected_answer_still_gives_the_default_controls(tmp_path, monkeypatch):
+    _pulled(tmp_path)
+    monkeypatch.setattr(hooks, "turn_start_context", lambda *a, **k: (_ for _ in ()).throw(KeyError("call_id")))
+    out = _start(tmp_path, _Client(dict(RESULT)))
+    assert DEFAULT_NOTE in out["hookSpecificOutput"]["additionalContext"]
+    assert "could not be read (KeyError" in out["systemMessage"]
+
+
+def test_no_turn_start_under_a_local_extraction_job(tmp_path):
+    agent_dir = _pulled(tmp_path)
+    (agent_dir / hooks.EXTRACTION_FILE).write_text(json.dumps({"callId": "c", "jobId": "j"}))
+    client = _Client(dict(RESULT))
+    out = _start(tmp_path, client)
+    assert client.calls == [] and "systemMessage" not in out
+
+
+def test_a_cut_request_is_said(tmp_path):
+    _pulled(tmp_path)
+    client = _Client(dict(RESULT))
+    out = _start(tmp_path, client, request="x" * 40_000)
+    assert len(client.calls[0][1]["request"]) == hooks.TURN_START_TEXT_MAX
+    assert "longer than the platform's 32,000 characters" in out["systemMessage"]
+
+
+def test_a_copy_that_cannot_tell_what_the_server_gives_says_so(tmp_path):
+    agent_dir = make_pulled_dir(tmp_path)
+    proc = _run("materialize", "--slug", SLUG, "--dir", str(agent_dir), "--server-url", SERVER_URL, "--model",
+                "sonnet", "--plugin-root", str(PLUGIN), "--channel", "api", cwd=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert "could not be read" in " ".join(json.loads(proc.stdout)["warnings"])
+
+
+def test_a_copy_without_a_channel_on_a_server_that_builds_one_says_to_pull_again(tmp_path):
+    _, summary, _ = _materialize(tmp_path, {"promptChannel": True, "turnStart": True}, channel=None)
+    assert "emulates no channel" in " ".join(summary["warnings"])

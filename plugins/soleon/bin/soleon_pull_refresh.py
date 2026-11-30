@@ -275,7 +275,13 @@ def refresh(agent_dir: Path, pull: Dict[str, Any], draft_raw: Dict[str, Any], cl
     try:
         support: Optional[Dict[str, bool]] = offer.support(lister()) if lister else None
     except SoleonClientError:
-        support = None  # unread: the pull's earlier record stands, and materialize says what it holds
+        support = None
+    if support is None:
+        # Unread now: the pull's earlier record stands, so the prompt is built as the record says it can be
+        # (and materialize words what it holds).
+        recorded = doc.load_json(agent_dir / doc.PULL_DIR / offer.PLATFORM_FILE) \
+            if (agent_dir / doc.PULL_DIR / offer.PLATFORM_FILE).is_file() else None
+        support = recorded if isinstance(recorded, dict) and "promptChannel" in recorded else None
     channel = str(pull.get("channel") or "")
     prompt_env = _terminal(client, slug, app_env, "get_agent_system_prompt",
                            {"channel": channel} if channel and support and support["promptChannel"] else None)

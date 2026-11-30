@@ -119,7 +119,11 @@ emulates ONE of them.
 2. `python3 "$PLUGIN/bin/soleon_newest.py" $ASSETS/pull_agent.py platform-check --dir $DIR --server-url "$SOLEON_MCP_URL"`
    → `{promptChannel, turnStart}` (also saved to `$DIR/.pull/platform.json`):
    whether this server builds the prompt for a channel and answers each turn's
-   start (`get_agent_turn_start`).
+   start (`get_agent_turn_start`). If it fails, apply the error-presentation
+   rule and run it once more; if it still fails, delete any old
+   `$DIR/.pull/platform.json`, call the prompt without `channel`, and say so in
+   the report (materialize then warns that this copy does not know what the
+   server can give it).
 3. `get_agent_system_prompt(slug, app_env="dev", channel=<channel>)` — pass
    `channel` only when `promptChannel` is true (an older server has no such
    parameter; materialize then says the prompt is the local channel's). Same pending/poll protocol

@@ -236,37 +236,49 @@ def conversation_messages(records: List[Dict[str, Any]]) -> List[Dict[str, str]]
         if role not in ("user", "assistant") or not text or text.startswith("SubagentStart hook additional context"):
             continue
         if out and out[-1]["role"] == role == "assistant":
-            out[-1]["content"] = (out[-1]["content"] + "\n" + text)[:TURN_START_TEXT_MAX]
+            out[-1]["content"] = out[-1]["content"] + "\n" + text
             continue
-        out.append({"role": role, "content": text[:TURN_START_TEXT_MAX]})
+        out.append({"role": role, "content": text})
+    for m in out:
+        m["content"] = m["content"][:TURN_START_TEXT_MAX]
     return out
 
 
-def request_and_history(agent_dir: Path, hook: Dict[str, Any], now: float) -> Tuple[Optional[str], List[Dict[str, str]]]:
-    """The request this run starts with and the conversation before it (last 40 messages)."""
+def request_and_history(agent_dir: Path, hook: Dict[str, Any], now: float
+                        ) -> Tuple[Optional[str], List[Dict[str, str]], bool]:
+    """`(request, history, cut)`: the request this run starts with, the conversation before it (last 40
+    messages) and whether either was cut to the platform's 32,000 characters.
+
+    The run's own transcript is the truth: Claude Code writes a spawn's prompt (and a resumed run's new
+    message) there before this hook runs, so its trailing user message IS this run's request, even when
+    two runs of one agent start at once. A request captured at the PreToolUse call is used only when the
+    transcript does not hold one: first a message sent to this very agent id, then a spawn of this agent
+    when there is no transcript at all."""
     request = None
-    requests = Path(hook.get("cwd") or os.getcwd()) / ".soleon" / REQUESTS_DIR
-    for key in (hook.get("agent_id"), hook.get("agent_type")):
-        if isinstance(key, str) and key and request is None:
-            request = _take_request(requests / (_safe_key(key) + ".json"), now)
-    if request is None:
-        request = _take_request(agent_dir / REQUEST_FILE, now)
-    else:
-        _take_request(agent_dir / REQUEST_FILE, now)  # consumed: it was this message's copy
     history: List[Dict[str, str]] = []
     path = subagent_transcript(hook)
-    if path is not None and path.is_file():
+    have_transcript = path is not None and path.is_file()
+    if have_transcript:
         try:
             history = conversation_messages(load_transcript(str(path)))
         except OSError:
-            history = []
-    if request is None and history and history[-1]["role"] == "user":
-        request = history[-1]["content"]
-    if request is not None and history and history[-1]["role"] == "user" and history[-1]["content"].strip() == \
-            request.strip()[:TURN_START_TEXT_MAX].strip():
-        history = history[:-1]
-    return (request[:TURN_START_TEXT_MAX] if request is not None else None), history[-TURN_START_HISTORY_MAX:]
+            history, have_transcript = [], False
+    if history and history[-1]["role"] == "user":
+        request = history.pop()["content"]
+    agent_id = hook.get("agent_id")
+    by_id = (Path(hook.get("cwd") or os.getcwd()) / ".soleon" / REQUESTS_DIR / (_safe_key(agent_id) + ".json")
+             if isinstance(agent_id, str) and agent_id else None)
+    captured = _take_request(by_id, now) if by_id is not None else None
+    spawned = _take_request(agent_dir / REQUEST_FILE, now)
+    if request is None:
+        request = captured if captured is not None else (spawned if not have_transcript else None)
+    cut = (request is not None and len(request) > TURN_START_TEXT_MAX) or any(
+        len(m["content"]) >= TURN_START_TEXT_MAX for m in history)
+    return (request[:TURN_START_TEXT_MAX] if request is not None else None), history[-TURN_START_HISTORY_MAX:], cut
 
+
+#: How long a turn start may take (the SubagentStart hook's timeout is 180 s).
+TURN_START_WAIT_S = 120.0
 
 MISSES_NOTE = ("this local run misses the platform's per-turn [Turn start] note and this turn's own Turn "
                "Controls")
@@ -295,7 +307,12 @@ def turn_start_context(agent_dir: Path, hook: Dict[str, Any], turn: str, now: fl
     fallback = [default_note] if per_turn and default_note else []
     display = str(pull.get("displayName") or pull.get("slug") or agent_dir.name)
     slug = str(pull.get("slug") or agent_dir.name)
-    request, history = request_and_history(agent_dir, hook, now)
+    if (agent_dir / EXTRACTION_FILE).exists():
+        # A local knowledge-base extraction job: its calls run on the job's own session, not a channel's turn
+        # (the platform refuses a channel there too), so no turn start is asked for it.
+        _stderr("soleon: under a local extraction job; no turn start is asked")
+        return fallback, []
+    request, history, cut = request_and_history(agent_dir, hook, now)
     if request is None:
         return fallback, ["Soleon: {}'s request for this run could not be read, so {}.".format(display, MISSES_NOTE)]
     args: Dict[str, Any] = {"slug": slug, "app_env": str(pull.get("appEnv") or "dev"), "request": request,
@@ -307,15 +324,32 @@ def turn_start_context(agent_dir: Path, hook: Dict[str, Any], turn: str, now: fl
         client = client_factory(str(pull.get("serverUrl") or DEFAULT_SERVER_URL))
     except SoleonClientError as exc:
         return fallback, ["Soleon: could not reach Soleon for this turn's start ({}), so {}.".format(exc, MISSES_NOTE)]
-    try:
-        envelope = await_control(client, slug, client.call_tool("get_agent_turn_start", args),
-                                 app_env=args["app_env"], interval_s=1.0)
-    except SoleonClientError as exc:
-        lacks = _server_lacks_turn_start(client)
-        if lacks:
+    answer: Dict[str, Any] = {}
+
+    def ask() -> None:
+        try:
+            answer["envelope"] = await_control(client, slug, client.call_tool("get_agent_turn_start", args),
+                                               app_env=args["app_env"], interval_s=1.0)
+        except SoleonClientError as exc:
+            answer["error"] = exc
+            answer["lacks"] = _server_lacks_turn_start(client)
+        except Exception as exc:  # noqa: BLE001 — reported below, never raised into the hook
+            answer["error"] = exc
+    # Bounded well inside the hook's own timeout: Claude Code kills a hook that runs over, and then even the
+    # Sent-at line and the default controls would be lost, with nothing said.
+    worker = threading.Thread(target=ask, daemon=True, name="soleon-turn-start")
+    worker.start()
+    worker.join(TURN_START_WAIT_S)
+    if worker.is_alive():
+        return fallback, ["Soleon: the platform did not answer this turn's start within {} s, so {}.".format(
+            int(TURN_START_WAIT_S), MISSES_NOTE)]
+    if "error" in answer:
+        if answer.get("lacks"):
             return fallback, ["Soleon: this server does not answer a turn's start yet (no get_agent_turn_start), "
                               "so {}.".format(MISSES_NOTE)]
-        return fallback, ["Soleon: this turn's start failed on the platform ({}), so {}.".format(exc, MISSES_NOTE)]
+        return fallback, ["Soleon: this turn's start failed on the platform ({}), so {}.".format(
+            answer["error"], MISSES_NOTE)]
+    envelope = answer.get("envelope")
     if not isinstance(envelope, dict) or is_platform_error(envelope) or envelope.get("state") != "done" \
             or not isinstance(envelope.get("result"), dict):
         detail = describe_error(envelope) if isinstance(envelope, dict) else str(envelope)
@@ -323,13 +357,16 @@ def turn_start_context(agent_dir: Path, hook: Dict[str, Any], turn: str, now: fl
     result = envelope["result"]
     context: List[str] = []
     messages: List[str] = []
+    if cut:
+        messages.append("Soleon: this run's request or conversation is longer than the platform's 32,000 "
+                        "characters a message; the turn start was asked with it cut there.")
     turn_note = str(result.get("turnControlsNote") or "").strip()
     if per_turn:
         context.append(turn_note or default_note)
     elif turn_note and default_note and turn_note != default_note:
         messages.append("Soleon: this turn's Turn Controls on the platform differ from the ones in the pulled "
                         "prompt (the request moves the effort band); this copy keeps the pulled ones until it is "
-                        "pulled again from a server that answers turn starts.")
+                        "pulled again (/pull-agent) from a server that answers turn starts.")
     note = result.get("note")
     if isinstance(note, str) and note.strip():
         context.append(note.strip())
@@ -353,6 +390,18 @@ def turn_start_context(agent_dir: Path, hook: Dict[str, Any], turn: str, now: fl
         messages.append("Soleon: on the platform this turn's first step would call {} for the request.".format(
             route["tool"]))
     return [c for c in context if c], messages
+
+
+def default_controls(agent_dir: Path) -> List[str]:
+    """The pulled default-effort Turn Controls note, when the prompt leaves the controls to each turn."""
+    try:
+        pull = json.loads((agent_dir / "pull.json").read_text(encoding="utf-8"))
+        prompt = json.loads((agent_dir / "prompt.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    prompt = prompt.get("result", prompt) if isinstance(prompt, dict) else {}
+    note = str((prompt or {}).get("turnControlsNote") or "").strip()
+    return [note] if note and isinstance(pull, dict) and pull.get("turnControlsPerTurn") is True else []
 
 
 def _server_lacks_turn_start(client) -> bool:
@@ -383,7 +432,7 @@ def start(hook: Dict[str, Any], now=None, out=None, client_factory=SoleonMcpClie
     try:
         extra, messages = turn_start_context(agent_dir, hook, record["turn"], now(), client_factory)
     except Exception as exc:  # noqa: BLE001 — the run still starts, and the person is told why the note is missing
-        extra, messages = [], ["Soleon: this turn's start could not be read ({}: {}), so {}.".format(
+        extra, messages = default_controls(agent_dir), ["Soleon: this turn's start could not be read ({}: {}), so {}.".format(
             type(exc).__name__, exc, MISSES_NOTE)]
     context += extra
     output: Dict[str, Any] = {"hookSpecificOutput": {"hookEventName": "SubagentStart",

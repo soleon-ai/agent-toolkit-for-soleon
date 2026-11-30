@@ -846,6 +846,15 @@ def materialize(args: argparse.Namespace) -> int:
             "The server cannot build the prompt for the {} channel yet (get_agent_system_prompt takes no channel), "
             "so the local prompt is the local channel's: its invocation context, output-format section and memory "
             "differ from a person's {} turn.".format(channel, channel))
+    if channel and not platform:
+        warnings.append(
+            "What the server can build for a local run could not be read (no .pull/platform.json: run "
+            "`pull_agent.py platform-check`), so this copy does not know whether its prompt is the {} channel's "
+            "or whether its turns get the platform's per-turn [Turn start] note.".format(channel))
+    if not channel and platform.get("promptChannel"):
+        warnings.append(
+            "This copy emulates no channel: its prompt is the local channel's, not the one a person's turn on "
+            "Slack, Soleon chat or the API gets. Pull it again (/pull-agent) to choose the channel.")
     if platform and not platform.get("turnStart"):
         warnings.append(
             "The server does not answer a turn's start yet (no get_agent_turn_start), so local runs miss the "
