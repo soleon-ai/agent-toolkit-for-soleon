@@ -213,7 +213,8 @@ def published_tools(tools: List[Dict[str, Any]], include_members: bool = False) 
         if not isinstance(schema, dict):
             schema = {"type": "object", "properties": {}}
         schema = offer.model_schema(json.loads(json.dumps(schema)))  # deep copy, JSON-clean
-        description = str(t.get("description") or "")
+        # An MCP tool with no description is described by its name (mcp.py MCPToolWrapper).
+        description = str(t.get("description") or t["name"])
         if t.get("approval"):
             props = schema.setdefault("properties", {})
             if not isinstance(props, dict):
@@ -918,15 +919,17 @@ class LocalDelegateRunner(LocalWorkerRunner):
 
     def run_delegate(self, delegate_id: str, task: str, *, turn: Optional[str] = None) -> Dict[str, Any]:
         spec = self.delegates[delegate_id]
-        label = "{} ({})".format(delegate_id, spec.get("name") or delegate_id)
+        # The model knows it by its tool name only; the record id stays internal, as on the platform.
+        shown = delegate_tool_name(self.delegates, delegate_id)
+        label = "{} ({})".format(shown, spec.get("name") or shown)
         if not task.strip():
-            return _text_result("{} needs a `task`: say what it should do.".format(delegate_id), True)
+            return _text_result("{} needs a `task`: say what it should do.".format(shown), True)
         if not self.binary:
             self.binary = claude_binary()
         if not self.binary:
             return _text_result(
                 "{} runs locally with Claude Code, and no Claude Code binary was found "
-                "(CLAUDE_CODE_EXECPATH is unset and `claude` is not on PATH).".format(delegate_id), True)
+                "(CLAUDE_CODE_EXECPATH is unset and `claude` is not on PATH).".format(shown), True)
         _log("{} → running the {} locally".format(label, spec["kind"]))
         return self._execute(label, lambda budget_run: self.delegate_command(
             delegate_id, task, turn=turn, budget_run=budget_run), turn)
@@ -1311,7 +1314,8 @@ class AgentToolsServer:
                  extraction_path: Optional[str] = None,
                  agent_dir: Optional[str] = None,
                  background: Optional["soleon_background.BackgroundCalls"] = None,
-                 loop_tools: Optional[Dict[str, Dict[str, Any]]] = None):
+                 loop_tools: Optional[Dict[str, Dict[str, Any]]] = None,
+                 page_results: bool = True):
         """`loop_tools` marks the AGENT's own server (None on a helper's,
         worker's or workflow manager's): the tools the platform loop offers on
         its own, as the pull recorded them (``agentTools``; may be empty for an
@@ -1373,8 +1377,11 @@ class AgentToolsServer:
         #: cut and read back the platform's way; elsewhere (a helper holding only
         #: an integration's tools) through `read_result_page`.
         self._pages: Dict[str, str] = {}
+        #: False on the workspace server's platform file tools: read_file pages itself, by line.
+        self.page_results = page_results
         self.reads_with_platform_reader = PLATFORM_RESULT_READER in taken
-        if tools and not self.reads_with_platform_reader and READ_RESULT_PAGE_TOOL["name"] not in taken:
+        if (tools and page_results and not self.reads_with_platform_reader
+                and READ_RESULT_PAGE_TOOL["name"] not in taken):
             self.published.append(json.loads(json.dumps(READ_RESULT_PAGE_TOOL)))
         #: AHP-1834 — the AGENT's own server runs helpers, workflows and
         #: workers in the background (soleon_background.py), with the three
@@ -1476,9 +1483,6 @@ class AgentToolsServer:
             return _text_result(self.stale_note, True)
         if name == READ_RESULT_PAGE_TOOL["name"] and name not in self._platform_name:
             return self._read_page(arguments or {})
-        if (name == PLATFORM_RESULT_READER and self.reads_with_platform_reader
-                and str((arguments or {}).get("result_id") or "") in self._pages):
-            return self._read_stored(arguments or {})
         if self.background is None:
             return self._paged(name, self._call(name, arguments))
         out = self._call_with_background(name, dict(arguments or {}))
@@ -1546,7 +1550,7 @@ class AgentToolsServer:
         if not parts or any(p.get("type") != "text" for p in parts):
             return out
         text = "\n".join(p["text"] for p in parts)
-        if len(text) <= RESULT_PAGE_CHARS:
+        if len(text) <= RESULT_PAGE_CHARS or not self.page_results:
             return out
         if self.reads_with_platform_reader:
             return self._cut(name, text, out.get("isError", False))
@@ -1583,7 +1587,8 @@ class AgentToolsServer:
             start = max(0, int(args.get("offset") or 0))
         except (TypeError, ValueError):
             start = 0
-        page_max = min(50_000, RESULT_PAGE_CHARS)
+        # The platform's 50,000-character page, made small enough that a page and its note pass whole.
+        page_max = min(50_000, RESULT_PAGE_CHARS - 300)
         try:
             size = min(page_max, max(1, int(args["limit"]))) if args.get("limit") else page_max
         except (TypeError, ValueError):
@@ -1629,6 +1634,9 @@ class AgentToolsServer:
         if name not in {t["name"] for t in self.published}:
             return _text_result("Unknown tool {!r} — not one of this agent's external tools.".format(name), True)
         args = dict(arguments or {})
+        if (name == PLATFORM_RESULT_READER and self.reads_with_platform_reader
+                and str(args.get("result_id") or "") in self._pages):
+            return self._read_stored(args)  # a result this server cut; any other id is the platform's
         if name == offer.EMIT_PLAN and self.plans is not None:
             # A loop tool: the platform loop answers it itself, with no tool server behind it.
             with self._state_lock:

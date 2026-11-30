@@ -306,12 +306,25 @@ def test_sent_at_uses_the_agents_own_time_zone_by_its_name():
     except Exception:  # noqa: BLE001 — no zone database here: the UTC fallback is what this host writes
         assert hooks.sent_at_line(WHEN, "America/New_York") == "Sent at: 2026-11-29 21:51 (Sunday) (UTC, UTC+00:00)"
         return
+    assert hooks.sent_at_line(datetime(2026, 11, 30, 2, 30, tzinfo=timezone.utc), "America/New_York") == \
+        "Sent at: 2026-11-29 21:30 (Sunday) (America/New_York, UTC-05:00)"
     assert hooks.sent_at_line(WHEN, "America/New_York") == \
         "Sent at: 2026-11-29 16:51 (Sunday) (America/New_York, UTC-05:00)"
 
 
-def test_an_unloadable_zone_is_written_in_utc_never_at_a_wrong_offset():
-    assert hooks.sent_at_line(WHEN, "Not/A_Zone") == "Sent at: 2026-11-29 21:51 (Sunday) (UTC, UTC+00:00)"
+def _zone_database() -> bool:
+    try:
+        from zoneinfo import available_timezones
+        return bool(available_timezones())
+    except ImportError:
+        return False
+
+
+def test_a_name_that_is_no_zone_is_written_as_the_platform_writes_it():
+    """The platform: its UTC clock under the name it was given. With no zone database here a real zone
+    cannot be told from a wrong one: UTC under "UTC", never a wrong offset under the zone's name."""
+    expected = "(Not/A_Zone, UTC+00:00)" if _zone_database() else "(UTC, UTC+00:00)"
+    assert hooks.sent_at_line(WHEN, "Not/A_Zone") == "Sent at: 2026-11-29 21:51 (Sunday) " + expected
 
 
 def test_the_start_hook_reads_the_zone_from_the_agents_config(tmp_path, monkeypatch):
@@ -323,4 +336,88 @@ def test_the_start_hook_reads_the_zone_from_the_agents_config(tmp_path, monkeypa
     out = io.StringIO()
     assert hooks.start({"agent_type": SLUG, "cwd": str(tmp_path)}, now=lambda: WHEN.timestamp(), out=out) == 0
     context = json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"]
-    assert context == "Sent at: 2026-11-29 21:51 (Sunday) (UTC, UTC+00:00)"
+    assert context == hooks.sent_at_line(WHEN, "Not/A_Zone")
+
+
+# ---------------------------------------------------------------------------
+# Review fixes
+# ---------------------------------------------------------------------------
+
+def test_a_tool_without_a_description_is_described_by_its_name():
+    tool = {"name": "mcp_x_ping", "kind": "external", "description": "", "inputSchema": {"type": "object"}}
+    assert shim.published_tools([tool])[0]["description"] == "mcp_x_ping"
+
+
+def test_read_tool_result_of_a_cut_result_works_in_the_background_too(tmp_path):
+    import soleon_background as bgm
+    big = "x" * (shim.RESULT_PAGE_CHARS * 2)
+    bg = bgm.BackgroundCalls(str(tmp_path), watch=False)
+    server = shim.AgentToolsServer(SLUG, [READER, FETCH], client=_Client(big), agent_dir=str(tmp_path),
+                                   background=bg, loop_tools={})
+    node = re.search(r'result_id="(node_\w+)"', _text(server.call("web_fetch", {"url": "u"}))).group(1)
+    started = server.call("run_in_background", {"tool": "read_tool_result",
+                                                "arguments": {"result_id": node, "offset": 0}})
+    assert "Started in the background as bg_1" in _text(started)
+    # the page arrives with the next answer after it finishes (here the start answer itself, or the wait)
+    out = _text(started) + _text(server.call("wait_for_background", {"ids": ["bg_1"]}))
+    assert 'Next part: read_tool_result(result_id="{}"'.format(node) in out
+    bg.close()
+
+
+def test_a_long_platform_read_is_cut_at_a_line_with_the_platforms_tail(tmp_path):
+    import soleon_workspace_mcp as wsm
+    lines = ["{}| {}".format(i, "y" * 400) for i in range(1, 201)]
+    text = "\n".join(lines) + "\n\n(Showing lines 1-200 of 900. Use offset=201 to continue.)"
+    out = wsm._fit_read({"content": [{"type": "text", "text": text}]}, None)["content"][0]["text"]
+    assert len(out) <= wsm._READ_MAX_CHARS + 100
+    kept = out.split("\n\n(")[0].split("\n")
+    assert kept[0].startswith("1| ") and out.endswith(
+        "(Showing lines 1-{} of 900. Use offset={} to continue.)".format(len(kept), len(kept) + 1))
+    short = {"content": [{"type": "text", "text": "1| a\n\n(End of file — 1 lines total)"}]}
+    assert wsm._fit_read(short, None) == short
+
+
+def test_a_refusal_names_the_path_the_model_wrote(tmp_path):
+    import soleon_workspace_mcp as wsm
+    root = tmp_path / "workspace"
+    root.mkdir()
+    ws = wsm.Workspace(str(root))
+
+    class _Fake:
+        def call(self, name, args):
+            return {"content": [{"type": "text", "text": "Error: File not found: " + args["path"]}], "isError": True}
+    out = wsm.call_tool(ws, "read_file", {"path": "/mnt/workspace/notes/a.md"}, wsm.PlatformWorkspace(ws, _Fake()))
+    assert out["content"][0]["text"] == "Error: File not found: /mnt/workspace/notes/a.md"
+
+
+def test_home_paths_are_never_the_workspace(tmp_path):
+    import soleon_workspace_mcp as wsm
+    root = tmp_path / "workspace"
+    root.mkdir()
+    ws = wsm.Workspace(str(root))
+    assert wsm._write_file(ws, path="~/x.txt", content="x") == "Error: Path ~/x.txt is outside writable directory"
+    assert not (root / "~").exists()
+
+
+def test_only_claude_codes_tool_result_files_are_readable_in_its_project_folder(tmp_path):
+    """The folder holds every session's transcript too (the draft's evals with their answers)."""
+    import soleon_workspace_mcp as wsm
+    root, project = tmp_path / "workspace", tmp_path / "project"
+    (project / "s1" / "tool-results").mkdir(parents=True)
+    root.mkdir()
+    (project / "s1" / "tool-results" / "big.txt").write_text("the whole result\n")
+    (project / "s1.jsonl").write_text("a transcript\n")
+    ws = wsm.Workspace(str(root), tool_results=[str(project)])
+    assert wsm._read_file(ws, path=str(project / "s1" / "tool-results" / "big.txt")).startswith("1| the whole")
+    assert "outside allowed directory" in wsm._read_file(ws, path=str(project / "s1.jsonl"))
+
+
+def test_a_container_path_is_attached_from_soleons_copy(tmp_path):
+    """attach_file of /mnt/workspace/... goes to the platform's attach_file (Soleon's copy), on every host."""
+    import soleon_progress
+    agent = tmp_path / "agent"
+    (agent / "workspace").mkdir(parents=True)
+    (agent / "workspace" / "flyer.png").write_bytes(b"stale")
+    assert soleon_progress.stage_local_file(agent, "t1", "/mnt/workspace/flyer.png", None) == (False, "")
+    handled, text = soleon_progress.stage_local_file(agent, "t1", "flyer.png", None)
+    assert handled and text.startswith("Delivered flyer.png")

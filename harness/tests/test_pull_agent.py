@@ -116,7 +116,7 @@ def test_subagent_frontmatter_and_body(pulled):
     # Claude Code's project data folder is a READ-ONLY root, so the agent can
     # read the overflow copy of a large tool result (…/tool-results/*.txt)
     # that Claude Code writes there instead of returning it inline.
-    readable = [ws[i + 1] for i, a in enumerate(ws) if a == "--readable"]
+    readable = [ws[i + 1] for i, a in enumerate(ws) if a == "--tool-results"]
     assert readable == [str(root / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9-]", "-", str(root.resolve())))]
     # /app/agent-config is the pulled agent's dir; the server opens only its skills/ (the platform's rule).
     assert [ws[i + 1] for i, a in enumerate(ws) if a == "--config-dir"] == [str(agent_dir.resolve())]
@@ -223,7 +223,7 @@ def test_helper_subagents_and_workflows(pulled):
     assert "the reply Soleon would send to the agent that called you" in d["subagent_res1"]["system"]
     assert d["subagent_res1"]["description"].startswith("Researcher. Hand off when: Look things up")
     assert d["workflow_mgr1"]["kind"] == "workflow" and d["workflow_mgr1"]["members"] == ["subagent_res1", "subagent_wri1"]
-    assert d["workflow_mgr1"]["system"].startswith("# Workflow `workflow_mgr1`")  # frontmatter stripped
+    assert d["workflow_mgr1"]["system"].startswith("# Workflow `research_team_workflow`")  # frontmatter stripped, no id
     assert d["workflow_mgr1"]["description"].startswith(
         "Research team (manager-led; members: Researcher, Writer). Runs when: Big research")
 

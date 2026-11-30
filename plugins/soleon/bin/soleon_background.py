@@ -176,7 +176,8 @@ class BackgroundCalls:
                 call.finished = time.monotonic()
                 if call.stopped == "cancel":
                     call.delivered = True
-                elif call.stopped == "interrupt" and call.ended:
+                elif call.stopped == "interrupt" and call.ended and (result or {}).get("isError"):
+                    # (a helper that finished by itself as it was being ended keeps its answer)
                     # Ended at the grace's end: what the platform reports for a helper with nothing to hand over.
                     call.result = {"content": [{"type": "text", "text": "[{} was stopped and had nothing to report]".format(
                         name)}]}

@@ -123,20 +123,27 @@ def sent_at_line(when: Optional[datetime] = None, zone: str = "") -> str:
     agent's time zone, named by its IANA name; with none set, the container's clock, which is UTC
     ("(UTC, UTC+00:00)"). Never this machine's zone: the platform agent never sees it.
 
-    A zone this Python cannot load (Windows has no zone database without the `tzdata` package) is
-    written in UTC, the platform's own clock, rather than at a wrong offset under the zone's name."""
+    A name that is not a time zone is what the platform writes for one: its UTC clock under that name.
+    With no zone database here (Windows without the `tzdata` package) a real zone cannot be told from a
+    wrong one, so the line is written in UTC under "UTC" rather than at a wrong offset under the zone's
+    name."""
     moment = when or datetime.now(timezone.utc)
     tz = None
+    tz_name = "UTC"
     if zone:
         try:
-            from zoneinfo import ZoneInfo
-            tz = ZoneInfo(zone)
-        except Exception:  # noqa: BLE001 — ZoneInfoNotFoundError, ValueError, no zoneinfo (3.8)
-            tz = None
+            from zoneinfo import ZoneInfo, available_timezones
+            try:
+                tz = ZoneInfo(zone)
+                tz_name = zone
+            except Exception:  # noqa: BLE001 — ZoneInfoNotFoundError, ValueError
+                if available_timezones():  # a zone database is here: the name is not a zone
+                    tz_name = zone
+        except ImportError:  # Python 3.8: no zoneinfo
+            pass
     now = moment.astimezone(tz if tz is not None else timezone.utc)
     offset = now.strftime("%z")
     offset_fmt = "{}:{}".format(offset[:3], offset[3:]) if len(offset) == 5 else offset
-    tz_name = zone if tz is not None else "UTC"
     return "Sent at: {} ({}, UTC{})".format(now.strftime("%Y-%m-%d %H:%M (%A)"), tz_name, offset_fmt)
 
 

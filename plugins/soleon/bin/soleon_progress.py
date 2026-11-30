@@ -138,11 +138,12 @@ def stage_local_file(agent_dir: Path, turn: str, path: str, filename: Optional[s
     workspace (the platform's own `attach_file` decides); True with the
     platform's confirmation or error text otherwise."""
     workspace = (agent_dir / "workspace").resolve()
-    from soleon_workspace_mcp import _posix_absolute, container_alias
-    # The agent names its files by the platform's paths (/mnt/workspace/...), as on Soleon.
-    mapped = container_alias(str(path or ""), workspace)
-    raw = mapped if mapped is not None else Path(str(path or ""))
-    absolute = mapped is not None or _posix_absolute(str(path or ""))
+    from soleon_workspace_mcp import _posix_absolute
+    # A container path (/mnt/workspace/...) is absolute on every host, Windows included (where
+    # Path("/mnt/x") has no drive): it is not in the local snapshot, so the platform's attach_file,
+    # which reads Soleon's copy of the workspace, delivers it.
+    raw = Path(str(path or ""))
+    absolute = _posix_absolute(str(path or ""))
     candidate = (raw if absolute else workspace / raw)
     try:
         resolved = candidate.resolve()

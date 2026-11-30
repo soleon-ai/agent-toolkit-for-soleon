@@ -66,7 +66,7 @@ _LIST_DEFAULT_MAX = 200
 _IGNORE_DIRS = {
     ".git", "node_modules", "__pycache__", ".venv", "venv",
     "dist", "build", ".tox", ".mypy_cache", ".pytest_cache",
-    ".ruff_cache", ".coverage", "htmlcov", "._extracted",
+    ".ruff_cache", ".coverage", "htmlcov", "._extracted", "._unpacked",
 }
 
 # --- tool surface: the platform's own definitions ------------------------------
@@ -273,10 +273,19 @@ def container_alias(raw: str, root: Path, config_dir: Optional[Path] = None) -> 
     return None
 
 
+#: The folder Claude Code keeps a tool answer in when it is too large to show
+#: (`<project data dir>/<session>/tool-results/<file>.txt`).
+TOOL_RESULTS_DIR = "tool-results"
+
+
 class Workspace:
-    def __init__(self, root: str, readable: Optional[List[str]] = None, config_dir: Optional[str] = None):
+    def __init__(self, root: str, readable: Optional[List[str]] = None, config_dir: Optional[str] = None,
+                 tool_results: Optional[List[str]] = None):
         self.root = Path(root).expanduser().resolve()
         self.readable = [Path(p).expanduser().resolve() for p in (readable or [])]
+        #: Claude Code's project data folders: only their tool-results files are readable (the
+        #: same folders hold every session's transcript, which the agent must never read).
+        self.tool_results = [Path(p).expanduser().resolve() for p in (tool_results or [])]
         #: The pulled agent's dir, standing in for the container's /app/agent-config.
         self.config_dir = Path(config_dir).expanduser().resolve() if config_dir else None
 
@@ -306,19 +315,23 @@ class Workspace:
         PermissionError with the platform's words when it may not be used."""
         text = str(raw).strip()
         mapped = container_alias(text, self.root, self.config_dir)
+        # `~` is never the workspace (relative_to_workspace refuses it); it expands like an absolute path.
+        absolute = _posix_absolute(text) or text.startswith("~")
         if mapped is not None:
             p = mapped
-        elif _posix_absolute(text):
+        elif absolute:
             p = Path(text).expanduser()
         else:
             p = self.root / text
         resolved = p.resolve()
-        if self._is_under(resolved, self.root):
+        if self._is_under(resolved, self.root) and not text.startswith("~"):
             return resolved
         if write:
             raise PermissionError("Path {} is outside writable directory".format(raw))
-        if _posix_absolute(text) and (self._config_readable(resolved)
-                                      or any(self._is_under(resolved, d) for d in self.readable)):
+        if absolute and (self._config_readable(resolved)
+                         or any(self._is_under(resolved, d) for d in self.readable)
+                         or any(self._is_under(resolved, d) and TOOL_RESULTS_DIR in resolved.relative_to(d).parts
+                                for d in self.tool_results)):
             return resolved
         raise PermissionError("Path {} is outside allowed directory".format(raw))
 
@@ -531,8 +544,8 @@ def _list_dir(ws: Workspace, path: Optional[str] = None, recursive: bool = False
                     continue
                 total += 1
                 if len(items) < cap:
-                    rel = item.relative_to(dp)
-                    items.append("{}/".format(rel) if item.is_dir() else str(rel))
+                    rel = item.relative_to(dp).as_posix()
+                    items.append("{}/".format(rel) if item.is_dir() else rel)
         else:
             for item in sorted(dp.iterdir(), key=lambda q: q.name):
                 if item.name in _IGNORE_DIRS or ws.hidden(item):
@@ -606,7 +619,15 @@ class PlatformWorkspace:
         return rel or "."
 
     def _platform(self, name: str, arguments: Dict[str, Any], rel: str) -> Dict[str, Any]:
-        return self.server.call(name, dict(arguments, path=rel))
+        out = self.server.call(name, dict(arguments, path=rel))
+        raw = str(arguments.get("path") or "")
+        text = _result_text(out)
+        if raw != rel and text.startswith("Error") and text.endswith(" " + rel) and len(out.get("content") or []) == 1:
+            # Soleon was sent the workspace-relative path; its refusal names the path the model wrote.
+            out = dict(out, content=[{"type": "text", "text": text[:len(text) - len(rel)] + raw}])
+        if name == "read_file" and not out.get("isError"):
+            out = _fit_read(out, arguments.get("offset"))
+        return out
 
     def call(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         rel = self._platform_path(arguments.get("path"))
@@ -630,6 +651,46 @@ class PlatformWorkspace:
         if mirrored.get("isError"):
             _log("{} {}: saved on Soleon, not mirrored locally ({})".format(name, rel, _result_text(mirrored)[:200]))
         return out
+
+
+_TAIL_RE = None
+
+
+def _fit_read(out: Dict[str, Any], offset: Any) -> Dict[str, Any]:
+    """A platform read_file answer longer than Claude Code passes whole (the platform serves up to
+    128k characters a read) is cut at a line, with the platform's own continuation tail, exactly as
+    a local read is cut (_READ_MAX_CHARS): the agent pages on with offset, as it would there."""
+    import re
+    global _TAIL_RE
+    parts = out.get("content") or []
+    if len(parts) != 1 or parts[0].get("type") != "text" or len(parts[0]["text"]) <= _READ_MAX_CHARS:
+        return out
+    text = parts[0]["text"]
+    if _TAIL_RE is None:
+        _TAIL_RE = re.compile(r"\n\n\((?:Showing lines \d+-\d+ of (\d+)\. Use offset=\d+ to continue\.|"
+                              r"End of file — (\d+) lines total)\)$")
+    m = _TAIL_RE.search(text)
+    if not m:
+        return out
+    total = int(m.group(1) or m.group(2))
+    lines = text[:m.start()].split("\n")
+    first = re.match(r"^(\d+)\| ", lines[0]) if lines else None
+    if not first:
+        return out
+    start_line = int(first.group(1))
+    kept, chars = [], 0
+    for line in lines:
+        chars += len(line) + 1
+        if chars > _READ_MAX_CHARS:
+            break
+        kept.append(line)
+    if not kept:
+        return out
+    end = start_line + len(kept) - 1
+    shown = int(offset) if isinstance(offset, int) and offset >= 1 else start_line
+    tail = ("\n\n(Showing lines {}-{} of {}. Use offset={} to continue.)".format(shown, end, total, end + 1)
+            if end < total else "\n\n(End of file — {} lines total)".format(total))
+    return dict(out, content=[{"type": "text", "text": "\n".join(kept) + tail}])
 
 
 def call_tool(ws: Workspace, name: str, arguments: Dict[str, Any],
@@ -723,6 +784,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("root", help="the local workspace copy (.soleon/agents/<slug>/workspace)")
     ap.add_argument("--readable", action="append", default=[],
                     help="extra READ-ONLY root (repeatable): Claude Code's folder of tool results too large for it")
+    ap.add_argument("--tool-results", action="append", default=[],
+                    help="Claude Code's project data folder (repeatable): only files in its tool-results/ "
+                         "folders are readable")
     ap.add_argument("--config-dir", default=None,
                     help="the pulled agent's dir: what /app/agent-config names (only its skills/ is readable)")
     ap.add_argument("--slug", default=None,
@@ -735,7 +799,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--read-only", action="store_true",
                     help="publish read_file and list_dir only (a spawn_worker worker's server)")
     args = ap.parse_args(argv)
-    ws = Workspace(args.root, args.readable, args.config_dir)
+    ws = Workspace(args.root, args.readable, args.config_dir, args.tool_results)
     ws.root.mkdir(parents=True, exist_ok=True)
     tools = list(READ_ONLY_TOOLS) if args.read_only else None
     platform = None
@@ -762,7 +826,7 @@ def _platform_file_tools(args: Any):
             else tools_mcp.TurnTracker(os.path.join(agent_dir, tools_mcp.TURN_FILE_NAME)))
     server = tools_mcp.AgentToolsServer(
         args.slug, entries, SoleonMcpClient(args.server_url, credentials_path=args.credentials),
-        app_env=args.app_env,
+        app_env=args.app_env, page_results=False,
         conversation=tools_mcp.ConversationTracker(os.path.join(agent_dir, ".local-conversation.json")),
         turn=turn)
     if not args.turn:
