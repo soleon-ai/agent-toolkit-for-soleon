@@ -157,6 +157,9 @@ REQUEST_FRESH_S = 15 * 60
 #: The earlier conversation a turn start carries (the platform's cap).
 TURN_START_HISTORY_MAX = 40
 TURN_START_TEXT_MAX = 32_000
+#: How long a turn start waits for the run's transcript to hold its request, and how often it looks.
+TRANSCRIPT_WAIT_S = 5.0
+TRANSCRIPT_POLL_S = 0.1
 
 
 def _safe_key(text: str) -> str:
@@ -249,20 +252,37 @@ def request_and_history(agent_dir: Path, hook: Dict[str, Any], now: float
     """`(request, history, cut)`: the request this run starts with, the conversation before it (last 40
     messages) and whether either was cut to the platform's 32,000 characters.
 
-    The run's own transcript is the truth: Claude Code writes a spawn's prompt (and a resumed run's new
-    message) there before this hook runs, so its trailing user message IS this run's request, even when
-    two runs of one agent start at once. A request captured at the PreToolUse call is used only when the
-    transcript does not hold one: first a message sent to this very agent id, then a spawn of this agent
-    when there is no transcript at all."""
+    The run's own transcript is the truth: its trailing user message IS this run's request, as the agent
+    got it, even when two runs of one agent start at once or another PreToolUse hook rewrote the call's
+    input. Claude Code may write that message only after this hook has started, so it is waited for (up
+    to TRANSCRIPT_WAIT_S). A request captured at the PreToolUse call is used only when the transcript
+    still does not hold one: first a message sent to this very agent id, then a spawn of this agent when
+    there is no transcript at all."""
     request = None
     history: List[Dict[str, str]] = []
     path = subagent_transcript(hook)
-    have_transcript = path is not None and path.is_file()
-    if have_transcript:
-        try:
-            history = conversation_messages(load_transcript(str(path)))
-        except OSError:
-            history, have_transcript = [], False
+    have_transcript = False
+    # Claude Code timestamps the run's request before this hook runs but may write it to the transcript
+    # file only after (a new Flyer Studio run, 2026-12-01: the hook found no transcript and sent the
+    # PreToolUse capture, which holds the call's input from BEFORE another PreToolUse hook rewrote it).
+    # The transcript is the request the agent got, so wait a little for it before using a capture.
+    deadline = time.monotonic() + TRANSCRIPT_WAIT_S
+    waited = False
+    while path is not None:
+        if path.is_file():
+            try:
+                history = conversation_messages(load_transcript(str(path)))
+                have_transcript = True
+            except OSError:
+                history, have_transcript = [], False
+        if (history and history[-1]["role"] == "user") or time.monotonic() >= deadline:
+            break
+        waited = True
+        time.sleep(TRANSCRIPT_POLL_S)
+    if waited:
+        _stderr("soleon: waited {:.1f}s for the run's transcript ({})".format(
+            TRANSCRIPT_WAIT_S - max(0.0, deadline - time.monotonic()),
+            "request found" if history and history[-1]["role"] == "user" else "no request in it"))
     if history and history[-1]["role"] == "user":
         request = history.pop()["content"]
     agent_id = hook.get("agent_id")
