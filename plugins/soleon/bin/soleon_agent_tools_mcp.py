@@ -347,6 +347,24 @@ class ConversationTracker:
         self._save({"conversation": self._id, "lastCallAt": self._now()})
         return self._id
 
+    def start_new_run(self) -> str:
+        """A NEW run of the agent (not a message to a running or finished one) starts a new conversation,
+        as each new conversation on the platform starts its own session. An app may have prepared that
+        conversation already (warming its session while Claude Code starts): it writes `nextRun: true`
+        beside the id, and that id is taken instead of minting one."""
+        with self._lock, _file_lock((self.path + ".lock") if self.path else None):
+            now = self._now()
+            data = self._load() or {}
+            cid = data.get("conversation") if isinstance(data.get("conversation"), str) else None
+            if cid and data.get("nextRun") is True:
+                _log("new run: the conversation {} prepared for it".format(cid))
+            else:
+                cid = __import__("uuid").uuid4().hex[:24]
+                _log("new run: new conversation {} → a new platform session".format(cid))
+            self._id = cid
+            self._save({"conversation": cid, "lastCallAt": now})
+            return cid
+
     def _save(self, data: Dict[str, Any]) -> None:
         if not self.path:
             return
