@@ -275,6 +275,29 @@ def test_a_request_another_hook_rewrote_is_asked_with_the_final_text(tmp_path, t
     assert not (final_dir / "toolu_01X.json").exists()  # consumed
 
 
+def test_a_stale_capture_takes_its_final_text_with_it_and_old_final_texts_are_pruned(tmp_path):
+    """A final text no run took never stays: a stale capture deletes its own, and a capture prunes any
+    older than a run's freshness window (a denied call, a capture a second spawn overwrote)."""
+    import os
+    agent_dir = _pulled(tmp_path)
+    final_dir = tmp_path / ".soleon" / hooks.FINAL_REQUESTS_DIR
+    final_dir.mkdir(parents=True)
+    (agent_dir / hooks.REQUEST_FILE).write_text(json.dumps({"request": "old", "at": 1_000.0, "toolUseId": "toolu_S"}))
+    (final_dir / "toolu_S.json").write_text(json.dumps({"request": "old final"}))
+    client = _Client(dict(RESULT))
+    out = _start(tmp_path, client, request=None)
+    assert client.calls == [] and "could not be read" in out["systemMessage"]
+    assert not (final_dir / "toolu_S.json").exists()
+    orphan, fresh = final_dir / "toolu_old.json", final_dir / "toolu_new.json"
+    for f in (orphan, fresh):
+        f.write_text(json.dumps({"request": "x"}))
+    os.utime(orphan, (NOW - hooks.REQUEST_FRESH_S - 60,) * 2)
+    os.utime(fresh, (NOW - 5,) * 2)
+    hooks.capture({"tool_name": "Agent", "cwd": str(tmp_path), "tool_use_id": "toolu_N",
+                   "tool_input": {"subagent_type": SLUG, "prompt": "Make a flyer."}}, now=lambda: NOW)
+    assert not orphan.exists() and fresh.exists()
+
+
 def test_without_a_final_text_the_capture_is_the_request(tmp_path):
     _pulled(tmp_path)
     hooks.capture({"tool_name": "Agent", "cwd": str(tmp_path), "tool_use_id": "toolu_02Y",

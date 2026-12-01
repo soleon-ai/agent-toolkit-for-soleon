@@ -149,7 +149,8 @@ def sent_at_line(when: Optional[datetime] = None, zone: str = "") -> str:
 
 #: Where the PreToolUse capture keeps the request a pulled agent's run was started or resumed with
 #: (Claude Code gives a SubagentStart hook no prompt): <agent dir>/REQUEST_FILE for a new run of that
-#: agent, and <project>/.soleon/REQUESTS_DIR/<to>.json for a message sent to a running or finished one.
+#: agent, and <project>/.soleon/REQUESTS_DIR/<to>.json for a message sent to a running or finished one
+#: (REQUESTS_DIR also holds FINAL_REQUESTS_DIR, below).
 REQUEST_FILE = ".local-request.json"
 REQUESTS_DIR = ".local-requests"
 #: A captured request older than this belongs to an earlier run.
@@ -182,6 +183,7 @@ def capture(hook: Dict[str, Any], now=None) -> int:
         target, text = tool_input.get("subagent_type"), tool_input.get("prompt")
     if not isinstance(target, str) or not target or not isinstance(text, str) or not text.strip():
         return EXIT_OK
+    _prune_final_requests(cwd / ".soleon" / FINAL_REQUESTS_DIR, now())
     record = json.dumps({"request": text, "at": now(), "to": target,
                          "toolUseId": hook.get("tool_use_id") if isinstance(hook.get("tool_use_id"), str) else None})
     try:
@@ -205,13 +207,31 @@ def _take_request(path: Path, now: float) -> Optional[str]:
         path.unlink()
     except OSError:
         pass
-    if not isinstance(data, dict) or not isinstance(data.get("request"), str):
+    if not isinstance(data, dict):
+        return None
+    # Taken (and deleted) whatever the capture's age: a stale capture's final text is no run's request.
+    final = _take_final_request(path, data.get("toolUseId"))
+    if not isinstance(data.get("request"), str):
         return None
     at = data.get("at")
     if not isinstance(at, (int, float)) or now - at > REQUEST_FRESH_S:
         return None
-    final = _take_final_request(path, data.get("toolUseId"))
     return final if final is not None else data["request"]
+
+
+def _prune_final_requests(final_dir: Path, now: float) -> None:
+    """Delete final texts no run took (a call that was denied or never started a run, or a capture that
+    was overwritten by a second spawn of the same agent): older than REQUEST_FRESH_S, they are no run's."""
+    try:
+        entries = list(final_dir.glob("*.json"))
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if now - entry.stat().st_mtime > REQUEST_FRESH_S:
+                entry.unlink()
+        except OSError:
+            pass
 
 
 def _take_final_request(capture_path: Path, tool_use_id: Any) -> Optional[str]:
