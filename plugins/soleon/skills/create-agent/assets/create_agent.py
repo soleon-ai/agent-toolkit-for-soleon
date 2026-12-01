@@ -16,7 +16,7 @@ to ask about first.
     validate     --brief brief.json [--agents list_agents.json]
                  → {valid, errors, warnings}; exit 1 when invalid
     plan         --brief brief.json [--agents list_agents.json]
-                 [--server-url https://mcp-dev.oppizi.com/mcp]
+                 [--server-url https://mcp-dev.soleon.ai/mcp]
                  → {calls, deploy, handoff, summary, links}; exit 1 when invalid
 
 `list_agents.json` is the raw answer of the MCP tool `list_agents(app_env="dev")`.
@@ -427,11 +427,21 @@ def display_of(entry: Dict[str, Any]) -> str:
 
 #: The Soleon SPA and the MCP server are two vanity hostnames over the SAME
 #: deployment, and each is a pure function of the env name: `mcp[-{env}].{base}`
-#: and `soleon[-{env}].{base}` (the platform's `stacks/_mcp_naming.py` and
-#: `stacks/ui_stack.py`, which mirror each other deliberately — prod drops the
-#: suffix, every other env carries it). So the page the person opens is DERIVED
-#: from the server this toolkit is connected to, never assumed.
+#: and `{site}[-{env}].{base}` (the platform's `stacks/_mcp_naming.py` and
+#: `stacks/_spa_origin.py`, which mirror each other deliberately — prod drops
+#: the suffix, every other env carries it). So the page the person opens is
+#: DERIVED from the server this toolkit is connected to, never assumed.
 _MCP_HOST_RE = re.compile(r"^mcp(?:-(?P<env>[a-z0-9-]+))?\.(?P<base>[a-z0-9-]+(?:\.[a-z0-9-]+)+)$")
+
+#: The site's first label. The soleon.ai domain uses the clean names Dan chose
+#: on 2026-12-01 (`app.soleon.ai`, `app-dev.soleon.ai`); every other base keeps
+#: the older `soleon[-{env}].{base}` form, so a toolkit still pointed at
+#: `mcp[-{env}].oppizi.com` during the move keeps getting a working link.
+_CLEAN_NAME_BASES = frozenset({"soleon.ai"})
+
+
+def _site_label(base: str) -> str:
+    return "app" if base in _CLEAN_NAME_BASES else "soleon"
 
 
 def soleon_links(server_url: Optional[str], slug: str) -> Dict[str, str]:
@@ -447,7 +457,8 @@ def soleon_links(server_url: Optional[str], slug: str) -> Dict[str, str]:
     if not match:
         return {}
     env, base = match.group("env"), match.group("base")
-    spa = "soleon.{}".format(base) if env is None else "soleon-{}.{}".format(env, base)
+    site = _site_label(base)
+    spa = "{}.{}".format(site, base) if env is None else "{}-{}.{}".format(site, env, base)
     # `?env=` is the SPA's app-env selector and the shareable form it stamps on
     # every route (`ui/src/state/EnvContext.tsx`). APP_ENV is the partition every
     # call in the plan writes to, so the link opens the agent that was just made.
