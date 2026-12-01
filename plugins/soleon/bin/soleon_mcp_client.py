@@ -538,6 +538,28 @@ class SoleonMcpClient:
             raw = _read_body(resp, ctype)
         return _parse_mcp_body(raw, ctype)
 
+    def list_tools(self) -> List[Dict[str, Any]]:
+        """`tools/list`: the tools the server offers this person, each with its
+        input schema. One refresh on a 401, as `call_tool` does."""
+        token = self._resolve_token()
+        for attempt in range(2):
+            try:
+                rpc = self._post({"jsonrpc": "2.0", "id": self._next_id, "method": "tools/list", "params": {}}, token)
+            except urllib.error.HTTPError as exc:
+                if getattr(exc, "code", 0) == 401 and attempt == 0 and self._try_refresh(seen=token):
+                    token = self._token or token
+                    continue
+                raise TransportError("Soleon MCP HTTP {} on tools/list".format(getattr(exc, "code", 0)))
+            except urllib.error.URLError as exc:
+                raise TransportError("Soleon MCP unreachable: {}".format(getattr(exc, "reason", exc)))
+            finally:
+                self._next_id += 1
+            tools = (rpc.get("result") or {}).get("tools") if isinstance(rpc, dict) else None
+            if not isinstance(tools, list):
+                raise TransportError("Soleon MCP tools/list answered no tool list")
+            return [t for t in tools if isinstance(t, dict)]
+        raise AuthError("Soleon rejected the token (401). " + RECONNECT_INSTRUCTION)
+
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """One `tools/call`; returns the tool's parsed JSON envelope."""
         token = self._resolve_token()
