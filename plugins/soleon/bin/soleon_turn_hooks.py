@@ -459,6 +459,13 @@ def _server_lacks_turn_start(client) -> bool:
         return False
 
 
+def is_new_run(hook: Dict[str, Any]) -> bool:
+    """A new run of the agent, not a resumed one: Claude Code writes a run's transcript only after its
+    SubagentStart hook, so a run that already has one is being resumed (SendMessage)."""
+    path = subagent_transcript(hook)
+    return path is None or not path.is_file()
+
+
 def start(hook: Dict[str, Any], now=None, out=None, client_factory=SoleonMcpClient) -> int:
     agent_dir = agent_dir_of(hook)
     if agent_dir is None:
@@ -475,6 +482,15 @@ def start(hook: Dict[str, Any], now=None, out=None, client_factory=SoleonMcpClie
     # builds refused as "Request ID already belongs to different code or scope"). Give the subagent the same
     # line before its first prompt (SubagentStart additionalContext reaches the subagent's own context).
     context = [sent_at_line(datetime.fromtimestamp(now(), timezone.utc), agent_time_zone(agent_dir))]
+    # A NEW run (an Agent spawn: Claude Code has written no transcript for it yet) is a new conversation, as
+    # each new conversation on the platform is its own session; a message to a running or finished run keeps
+    # its conversation. Before 2026-12-01 a new run continued the last one's conversation for 30 idle minutes,
+    # so three Flyer Studio designs in a row shared one platform session.
+    if is_new_run(hook) and not (agent_dir / EXTRACTION_FILE).exists():
+        try:
+            ConversationTracker(str(agent_dir / ".local-conversation.json")).start_new_run()
+        except OSError as exc:
+            _stderr("soleon: could not start this run's conversation: {}".format(exc))
     # Then what the platform's loop adds at the start of the turn for this request (its [Turn start] note and
     # the turn's Turn Controls); what cannot be had is said to the person, never made up.
     try:
