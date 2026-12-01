@@ -255,25 +255,32 @@ def test_a_resumed_run_sends_its_message_and_the_conversation_before_it(tmp_path
                                {"role": "assistant", "content": "Reading the brief.\nHere are two options."}]
 
 
-def test_the_request_is_the_one_the_agent_got_even_when_written_after_the_hook_starts(tmp_path, monkeypatch):
-    """Another PreToolUse hook may rewrite the Agent call's prompt (Flyer Studio swaps its request marker for
-    the request), and Claude Code may write the run's transcript only after SubagentStart began: the turn
-    start waits for the transcript and asks with what the agent got, never the captured marker (2026-12-01:
-    the platform was asked about "FLYER-STUDIO-REQUEST:f3887051b2d8" and told the agent to ask first)."""
-    import threading
-    monkeypatch.setattr(hooks, "TRANSCRIPT_WAIT_S", 3.0)
+@pytest.mark.parametrize("tool", ["Agent", "SendMessage"])
+def test_a_request_another_hook_rewrote_is_asked_with_the_final_text(tmp_path, tool):
+    """Claude Code runs every PreToolUse hook on the call's original input, so the capture holds what the
+    model wrote. A hook that rewrites the request (Flyer Studio swaps its marker for the request) records
+    the final text under the call's id, and the turn start asks with it (2026-12-01: the platform was asked
+    about "FLYER-STUDIO-REQUEST:f3887051b2d8" and told the agent to ask a question first)."""
     _pulled(tmp_path)
-    transcript = tmp_path / "agent-a1.jsonl"
-
-    def write_later():
-        import time as _t
-        _t.sleep(0.4)
-        transcript.write_text(json.dumps({"message": {"role": "user", "content": "Make a flyer for Chipotle."}})
-                              + "\n")
-
-    threading.Thread(target=write_later, daemon=True).start()
+    marker = "FLYER-STUDIO-REQUEST:f3887051b2d8 (exactly that text)"
+    tool_input = ({"subagent_type": SLUG, "prompt": marker} if tool == "Agent" else {"to": "a1", "message": marker})
+    hooks.capture({"tool_name": tool, "cwd": str(tmp_path), "tool_use_id": "toolu_01X",
+                   "tool_input": tool_input}, now=lambda: NOW - 5)
+    final_dir = tmp_path / ".soleon" / hooks.FINAL_REQUESTS_DIR
+    final_dir.mkdir(parents=True)
+    (final_dir / "toolu_01X.json").write_text(json.dumps({"request": "Make a flyer for Chipotle."}))
     client = _Client(dict(RESULT))
-    _start(tmp_path, client, request="FLYER-STUDIO-REQUEST:f3887051b2d8 (exactly that text)", transcript=transcript)
+    _start(tmp_path, client, request=None)
+    assert client.calls[0][1]["request"] == "Make a flyer for Chipotle."
+    assert not (final_dir / "toolu_01X.json").exists()  # consumed
+
+
+def test_without_a_final_text_the_capture_is_the_request(tmp_path):
+    _pulled(tmp_path)
+    hooks.capture({"tool_name": "Agent", "cwd": str(tmp_path), "tool_use_id": "toolu_02Y",
+                   "tool_input": {"subagent_type": SLUG, "prompt": "Make a flyer for Chipotle."}}, now=lambda: NOW - 5)
+    client = _Client(dict(RESULT))
+    _start(tmp_path, client, request=None)
     assert client.calls[0][1]["request"] == "Make a flyer for Chipotle."
 
 
