@@ -862,6 +862,14 @@ def materialize(args: argparse.Namespace) -> int:
             "are in the prompt).")
     if prompt_result.get("memoryUnavailable"):
         warnings.append(str(prompt_result["memoryUnavailable"]))
+    loop_cfg = config.get("loop") if isinstance(config, dict) and isinstance(config.get("loop"), dict) else {}
+    if loop_cfg.get("liveThinking") == "on":
+        # Checked 2026-12-01: Claude Code hands back the model's thinking blank (a signature only), with
+        # showThinkingSummaries, --forward-subagent-text and partial messages on. Nothing is faked locally.
+        warnings.append(
+            "Live thinking is on for this agent: on Soleon a person in a one-person conversation sees its thinking "
+            "summary while it writes. A local run cannot show it, because Claude Code returns the model's thinking "
+            "blank; the agent itself behaves the same.")
 
     pulled_at = _now_iso()
     # The platform sends the model a thinking level per turn (the `thinking`

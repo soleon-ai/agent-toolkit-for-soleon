@@ -121,6 +121,17 @@ def test_memory_unavailable_is_reported(tmp_path):
     assert "This draft session has no memory access." in summary["warnings"]
 
 
+def test_live_thinking_is_named_as_not_shown_locally(tmp_path, monkeypatch):
+    """An agent with Live thinking on: Soleon shows its thinking summary, a local run cannot
+    (Claude Code returns the thinking blank, checked 2026-12-01), and the pull says so."""
+    import _local_emulation_fixtures as fx
+    deployed = json.loads(json.dumps(fx.DEPLOYED_CONFIG))
+    deployed["loop"]["liveThinking"] = "on"
+    monkeypatch.setattr(fx, "DEPLOYED_CONFIG", deployed)
+    _, summary, _ = _materialize(tmp_path, {"promptChannel": True, "turnStart": True})
+    assert any("Live thinking is on" in w and "cannot show it" in w for w in summary["warnings"])
+
+
 def test_a_pull_without_a_support_record_behaves_as_before(tmp_path):
     agent_dir, summary, body = _materialize(tmp_path, None, channel=None)
     assert DEFAULT_NOTE in body and summary["warnings"] == [] and summary["channel"] is None
