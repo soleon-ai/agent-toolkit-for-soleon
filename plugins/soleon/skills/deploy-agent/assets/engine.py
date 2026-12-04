@@ -1,6 +1,6 @@
 """CliEngine — the single seam between the converter and the `allium` engine.
 
-Resolution order: bundled binary (<plugin>/bin/allium-{os}-{arch}) first, PATH
+Resolution order: bundled binary (<plugin>/scripts/allium-{os}-{arch}) first, PATH
 fallback second. The PATH fallback is version-pinned to contract.json's
 engine_version because every parsed-output fact (diagnostics shape, raw
 default_expr semantics, exit-code behavior) was verified against that exact
@@ -53,7 +53,7 @@ class ContractError(EngineError):
 
 
 def plugin_root() -> Path:
-    """Locate the plugin root that holds bin/ and contract.json.
+    """Locate the plugin root that holds scripts/ and contract.json.
 
     CLAUDE_PLUGIN_ROOT wins when the host sets it; otherwise fall back to
     this file's location: assets/ -> deploy-agent/ -> skills/ -> plugin/.
@@ -140,7 +140,7 @@ def resolve(contract: dict, root: Path | None = None) -> tuple[str, str]:
     root = root or plugin_root()
     pinned = contract["engine_version"]
     name = _expected_binary_name()
-    bundled = root / "bin" / name
+    bundled = root / "scripts" / name
     if bundled.is_file() and os.access(bundled, os.X_OK):
         return str(bundled), _binary_version(str(bundled))
 
@@ -151,7 +151,7 @@ def resolve(contract: dict, root: Path | None = None) -> tuple[str, str]:
             raise EngineVersionMismatch(
                 f"PATH allium is {version}, but this plugin is verified against "
                 f"{pinned} (no bundled binary for your platform: expected "
-                f"bin/{name}). Fix: install the pinned version with\n  "
+                f"scripts/{name}). Fix: install the pinned version with\n  "
                 + _PINNED_INSTALL.format(version=pinned)
                 + "\nor set ALLIUM_ENGINE_UNPINNED=1 to accept the mismatch at "
                 "your own risk."
@@ -159,7 +159,7 @@ def resolve(contract: dict, root: Path | None = None) -> tuple[str, str]:
         return on_path, version
 
     raise EngineNotFound(
-        f"No allium engine found. Expected bundled binary bin/{name} under "
+        f"No allium engine found. Expected bundled binary scripts/{name} under "
         f"{root}, and no `allium` on PATH. Fix: install the pinned version with\n  "
         + _PINNED_INSTALL.format(version=pinned)
         + f"\n(supported bundled platforms are listed in {root / 'README.md'})."

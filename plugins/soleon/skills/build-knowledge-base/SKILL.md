@@ -28,7 +28,7 @@ plain sentence of what went wrong, (2) the verbatim error in a code block,
 (3) the single next action.
 
 `$PLUGIN` = the plugin root (two levels above `skills/build-knowledge-base/`).
-`$RUN` = `python3 "$PLUGIN/bin/soleon_newest.py" "$PLUGIN/bin/soleon_kb_local_ingest.py"`.
+`$RUN` = `python3 "$PLUGIN/scripts/soleon_newest.py" "$PLUGIN/scripts/soleon_kb_local_ingest.py"`.
 Every tool below is on the `soleon` server.
 
 ## Step 0 — Preconditions
@@ -142,7 +142,7 @@ call a run successful while a source failed.
 To keep a base current without anyone at the machine, install a daily task:
 
 ```
-python3 "$PLUGIN/bin/soleon_kb_refresh.py" install --kb <kb_id> --source <source_id> [--source …] \
+python3 "$PLUGIN/scripts/soleon_kb_refresh.py" install --kb <kb_id> --source <source_id> [--source …] \
     --project <the project folder where kb-extractor is pulled> --at 06:30 [--waive-budget]
 ```
 

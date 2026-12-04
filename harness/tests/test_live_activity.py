@@ -1,4 +1,4 @@
-"""bin/soleon_activity.py — the live activity feed of a local run.
+"""scripts/soleon_activity.py — the live activity feed of a local run.
 
 An app calling an agent through Soleon's API can ask for its live activity
 (`soleon_activity`): each finished step with the status line's safe label and

@@ -40,6 +40,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -205,14 +206,34 @@ def _fetch_skill_files(agent_dir: Path, pull: Dict[str, Any], client) -> None:
     doc.dump_json(agent_dir / doc.PULL_DIR / "skills.json", skills_env)
 
 
+#: The folder the plugin's scripts lived in before 1.1.0. claude.ai refuses a plugin with a top-level
+#: bin/ (claude.com/docs/plugins/platform-support), so they moved to scripts/ (2026-12-04).
+_OLD_SCRIPTS_DIR = "bin"
+
+
+def names_old_scripts_dir(pull: Dict[str, Any]) -> bool:
+    """True when the agent's subagent file still starts its servers from <plugin>/bin/ (its helpers'
+    files are written by the same materialize). A live checkout keeps the same plugin folder across
+    the move, so only the file itself shows it."""
+    f = pull.get("subagentFile")
+    if not f:
+        return False
+    try:
+        text = Path(str(f)).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return re.search(r"[/\\]{}[/\\]soleon_[a-z_]+\.py".format(_OLD_SCRIPTS_DIR), text) is not None
+
+
 def follow_plugin(agent_dir: Path, pull: Dict[str, Any], runner=subprocess.run, client=None) -> Optional[str]:
     """Move a pulled agent onto the running plugin when it names another
-    version's folder; None when it already does. Local files only, except one
+    version's folder, or the scripts folder from before 1.1.0; None when it
+    already runs from the right place. Local files only, except one
     read of the skill files' texts when the saved answers predate them (a pull
     before 1.0.20: 2026-11-17, flyer-builder-app's 431 KB engine had none and
     the move was refused)."""
     root = current_plugin_root()
-    if _same_root(pull.get("pluginRoot"), root):
+    if _same_root(pull.get("pluginRoot"), root) and not names_old_scripts_dir(pull):
         return None
     display = str(pull.get("displayName") or pull.get("slug") or agent_dir.name)
     try:

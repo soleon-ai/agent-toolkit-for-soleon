@@ -39,7 +39,7 @@ def resolved():
 
 def test_bundled_binary_resolves_first(resolved):
     contract, binary, version = resolved
-    assert "plugins/soleon/bin/allium-" in binary.replace("\\", "/")
+    assert "plugins/soleon/scripts/allium-" in binary.replace("\\", "/")
     assert version == contract["engine_version"]
 
 
@@ -51,7 +51,7 @@ def test_arch_normalization_map():
 
 
 def test_missing_binary_actionable_error(tmp_path, monkeypatch):
-    # A plugin root with a contract but no bin/ and an empty PATH.
+    # A plugin root with a contract but no scripts/ and an empty PATH.
     shutil.copy(PLUGIN / "contract.json", tmp_path / "contract.json")
     monkeypatch.setenv("PATH", str(tmp_path))
     contract = engine.load_contract(tmp_path)

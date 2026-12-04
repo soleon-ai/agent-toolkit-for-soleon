@@ -22,7 +22,7 @@ SOFTWARE.
 
 ---
 PROVENANCE (bet-1 vendoring)
-Binary: bin/allium-darwin-arm64
+Binary: scripts/allium-darwin-arm64
 Built from: https://github.com/juxt/allium-tools tag v3.2.4
 Source commit: 8e90f2e29740ef7203e1d36d1cdac5173366717b
 Built on: 2026-06-12T16:30:20Z, darwin-arm64, cargo 1.95.0 (f2d3ce0bd 2026-03-21)

@@ -1,4 +1,4 @@
-"""bin/soleon_workspace_mcp.py — the stdio server is driven as a real subprocess
+"""scripts/soleon_workspace_mcp.py — the stdio server is driven as a real subprocess
 over newline-delimited JSON-RPC: initialize, tools/list (the platform's four
 filesystem tools, byte-for-byte names + schemas), tools/call round trips, path
 escapes rejected as error results, read-only extra roots."""

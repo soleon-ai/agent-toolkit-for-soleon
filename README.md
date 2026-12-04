@@ -1,19 +1,28 @@
 # agent-toolkit-for-soleon
 
-Bring Soleon into your coding agent. This repository publishes
-the `soleon` plugin: a connection to the Soleon server plus a set of skills for
-building, testing and running Soleon agents without leaving your editor.
+Bring Soleon into your coding agent. This repository publishes two plugins:
+
+- **`soleon`**, for Claude Code: a connection to the Soleon server plus a set of
+  skills for building, testing and running Soleon agents without leaving your
+  editor.
+- **`soleon-chat`**, for claude.ai (Chat and Cowork): the same connection, fixed to
+  the Soleon production system, and the skills that only call Soleon's tools.
+  It is generated from `soleon`; see
+  [`plugins/soleon-chat/README.md`](plugins/soleon-chat/README.md).
+
+Each plugin has two parts:
 
 - **The connection** is a standard MCP server (`soleon`, OAuth sign-in). Its tools
   are discovered live, so a new Soleon tool appears without a plugin update. Full
   reference: [TOOLS.md](TOOLS.md).
 - **The skills** are `SKILL.md` folders under [`plugins/soleon/skills/`](plugins/soleon/skills/).
 
-Today the repository is packaged for **Claude Code**: the install files it ships
-are Claude Code's (`.claude-plugin/`, `plugins/soleon/.mcp.json`). The MCP server
-works with any MCP client, and the skills use the common `SKILL.md` layout, but
-packaging for another harness (its own install file, and versions of the skills
-that write Claude Code subagents) is not here yet.
+The repository is packaged for **Claude Code** and **claude.ai**: the install
+files it ships are the Claude plugin format (`.claude-plugin/`, each plugin's
+`.mcp.json`). The MCP server works with any MCP client, and the skills use the
+common `SKILL.md` layout, but packaging for another harness (its own install
+file, and versions of the skills that write Claude Code subagents) is not here
+yet.
 
 ## Install (Claude Code)
 
@@ -49,9 +58,9 @@ a URL carrying an API-Gateway stage path breaks OAuth discovery.
 
 ### One plugin, every role
 
-There is one plugin, `soleon`, for everyone. It asks consent for every Soleon
-scope family, and Soleon decides what you can actually do from your real
-permissions: the server lists only the tools you may use and re-checks your
+There is one plugin, `soleon`, for everyone (`soleon-chat` asks the same consent
+in claude.ai). It asks consent for every Soleon scope family, and Soleon decides
+what you can actually do from your real permissions: the server lists only the tools you may use and re-checks your
 permissions on every call. Installing it does not make you an admin; the
 platform-admin tools stay hidden from a member, and a call to one made by hand
 with the same token is refused.
@@ -65,6 +74,17 @@ with the same token is refused.
 > upgrade the same way; the last one's **Soleon access token** setting is obsolete
 > and can be deleted from your keychain.)
 
+## Install (claude.ai)
+
+In claude.ai: **Customize > Plugins > Add marketplace**, enter
+`soleon-ai/agent-toolkit-for-soleon`, then install **Soleon** (`soleon-chat`) and
+connect its Soleon connector. It connects to the production system
+(`https://mcp.oppizi.com/mcp`); local agent runs, hooks and the skills that run
+scripts on your machine are in the Claude Code plugin only.
+
+As of 2026-12-04, Soleon's sign-in accepts only Claude Code, so the connector
+cannot connect from claude.ai until the platform allows claude.ai as a client.
+
 ## What the skills do
 
 | Area | Skills |
@@ -77,6 +97,11 @@ with the same token is refused.
 | Knowledge bases | `browse-knowledge`, `build-knowledge-base`, `pull-knowledge-base` |
 | Release | `deploy-to-dev`, `promote`, `compare-environments`, `release-check`, `roll-back`, `pause-agent` |
 | Watch it | `read-a-conversation`, `failures-check`, `usage-check`, `cost-check` |
+
+`soleon-chat` (claude.ai) has every skill except the ones that ship files besides
+`SKILL.md` or run anything on your machine: `create-agent`, `deploy-agent`, `pull-agent`,
+`run-local-eval`, `write-skill-scripts`, `build-knowledge-base` and
+`pull-knowledge-base`.
 
 A few in more detail:
 
@@ -109,21 +134,23 @@ Full usage, escape hatches and troubleshooting:
 
 ```
 agent-toolkit-for-soleon/
-├── .claude-plugin/          marketplace manifest (lists the one plugin)
+├── .claude-plugin/          marketplace manifest (lists `soleon` and `soleon-chat`)
 ├── plugins/
 │   ├── scope_pin.json       generated scope pin + sha256, vendored from the platform
-│   └── soleon/              the plugin that ships
-│       ├── .claude-plugin/  manifest
-│       ├── .mcp.json        the soleon MCP server + its OAuth scope pin
-│       ├── README.md        install, usage, supported platforms, escape hatches
-│       ├── bin/             vendored allium engine (provenance in LICENSES/), the
-│       │                    local-emulation stdio MCP servers, hooks and shared
-│       │                    client (stdlib Python)
-│       ├── hooks/hooks.json saves under .soleon/agents/ → Soleon draft; each local
-│       │                    agent run → one trace turn
-│       ├── contract.json    platform validation contract, generated from source
-│       ├── LICENSES/        MIT notice + binary provenance chain
-│       └── skills/          the skills listed above
+│   ├── soleon/              the Claude Code plugin
+│   │   ├── .claude-plugin/  manifest
+│   │   ├── .mcp.json        the soleon MCP server + its OAuth scope pin
+│   │   ├── README.md        install, usage, supported platforms, escape hatches
+│   │   ├── scripts/         vendored allium engine (provenance in LICENSES/), the
+│   │   │                    local-emulation stdio MCP servers, hooks and shared
+│   │   │                    client (stdlib Python)
+│   │   ├── hooks/hooks.json saves under .soleon/agents/ → Soleon draft; each local
+│   │   │                    agent run → one trace turn
+│   │   ├── contract.json    platform validation contract, generated from source
+│   │   ├── LICENSES/        MIT notice + binary provenance chain
+│   │   └── skills/          the skills listed above
+│   └── soleon-chat/         the claude.ai plugin, generated from soleon/ by
+│                            harness/build_claude_ai_plugin.py (never edited by hand)
 ├── preflight/               frozen correctness oracle (schema fixture + contract doc)
 ├── harness/                 validator, tests and generators; never ships
 ├── samples/, transcripts/,  experiment records from the deploy-agent prototype
@@ -134,18 +161,21 @@ agent-toolkit-for-soleon/
 └── docs/                    the public docs page (GitHub Pages)
 ```
 
-Anything the plugin needs at runtime lives in `plugins/`; everything else is
+Anything the plugins need at runtime lives in `plugins/`; everything else is
 harness. The packaging tests enforce that boundary: one of them copies
 `plugins/soleon/` into a bare directory and runs a conversion end to end.
 
 ## Running the tests
 
+With [uv](https://docs.astral.sh/uv/) (no install step; it fetches Python and
+pytest for the run):
+
 ```bash
-python3 -m pytest harness/tests -o addopts=""
+uv run --no-project --python 3.14 --with pytest python -m pytest harness/tests -o addopts=""
 ```
 
-Any Python 3.10+ with pytest works. The contract-drift test also needs a checkout
-of the Soleon platform repository.
+Any Python 3.10+ with pytest works too: `python3 -m pytest harness/tests -o addopts=""`.
+The contract-drift test also needs a checkout of the Soleon platform repository.
 
 ## Contributing
 
@@ -153,10 +183,13 @@ of the Soleon platform repository.
    `harness/`.
 2. Add a skill under `plugins/soleon/skills/` and to `EXPECTED_SKILLS` in
    `harness/tests/test_packaging.py`.
-3. After changing platform code, regenerate the vendored artifacts:
+3. After any change to `plugins/soleon/`, regenerate the claude.ai plugin:
+   `python3 harness/build_claude_ai_plugin.py` (`test_claude_ai_plugin.py` fails
+   until you do). Never edit `plugins/soleon-chat/` by hand.
+4. After changing platform code, regenerate the vendored artifacts:
    `python3 harness/sync_contract.py` and `python3 harness/sync_scope_pin.py` (the
    drift tests fail otherwise).
-4. Every test green before review. A new failure mode gets a negative test, not a
+5. Every test green before review. A new failure mode gets a negative test, not a
    workaround.
 
 A pull request into `main` needs one approval. CI runs on every push and pull
