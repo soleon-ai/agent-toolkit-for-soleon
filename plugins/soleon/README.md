@@ -8,7 +8,16 @@ MCP servers and knowledge bases. It carries the `create-agent` and
 reverse arrow `pull-agent` with `run-local-eval` (Soleon agent → local Claude
 Code subagent, edited as files whose every save lands on your draft),
 `pull-knowledge-base` (a knowledge base's text sources as local files, pushed back
-one at a time on your word), and 27 one-job starter skills.
+one at a time on your word), `build-knowledge-base` (a knowledge base built by
+Soleon's ingestion, with the model calls that decide its pages run on your
+Claude Code), `write-evals`, `write-skill-scripts`, and 27 one-job starter
+skills: 35 skills in all.
+
+> **Claude Code or claude.ai.** This plugin, `soleon`, is for Claude Code. For
+> claude.ai (Chat and Cowork), install `soleon-chat` from the same marketplace
+> instead: it connects to the production system (`https://mcp.oppizi.com/mcp`)
+> and carries the 28 skills that only call Soleon's tools (no local agent runs,
+> hooks or scripts).
 
 > **Replaces `observer`, `builder` and `admin`.** See *Upgrading* below — there
 > is no alias, so an existing install will not update itself.
@@ -290,19 +299,38 @@ local file. A push **re-ingests the source** — Soleon rebuilds its pages and
 facts, which costs money — and, since knowledge bases have no draft, **reaches
 every environment at once**. Web-page, MCP and file sources are never pushed.
 
+## Build a knowledge base on your machine
+
+```
+/build-knowledge-base <kb id or slug>
+```
+
+Soleon runs the ingestion as it always does: it converts each source and writes
+the pages, links, facts, concepts and versions. Only the model calls that
+decide a source's pages come to your machine, and your Claude Code answers them
+(`ingest_kb_sources` or `manage_kb_source` with `local=true`, then
+`local_kb_ingest`). Sources are added staged (`add_kb_source` with
+`ingest=false`) and cost nothing until the run starts. An MCP source (Confluence
+and the like) is extracted here by the pulled `kb-extractor` agent, which needs
+the right to run that agent. Embeddings, the contradiction check and the
+scheduled linter stay on Soleon. A page written by hand (`put_kb_page`) gets no
+facts or links: only a source's ingestion makes them. A daily refresh can be
+scheduled on your machine with `scripts/soleon_kb_refresh.py install`.
+
 ## Authentication
 
 Sign-in is **OAuth 2.1** — there is no token to paste and nothing to rotate. The
-first request to the server opens the flow in your browser (or run
-`claude mcp login` explicitly); Claude Code then holds a short-lived access token
-and refreshes it for you.
+first request to the server opens the flow in your browser (or run `/mcp`, pick
+`plugin:soleon:soleon` and sign in); Claude Code then holds a short-lived access
+token and refreshes it for you.
 
-The plugin pins the 21 scopes listed above — every scope family — so the token
+The plugin pins the 26 scopes listed above — every scope family — so the token
 may consent to the whole surface; what it can actually reach is still decided by
 your Soleon permissions on every request.
 
 The install prompt offers a **Soleon MCP server URL**, defaulting to the dev system
-(`https://mcp-dev.oppizi.com/mcp`). Point it at another environment to work there;
+(`https://mcp-dev.oppizi.com/mcp`); the production system is
+`https://mcp.oppizi.com/mcp`. Point it at another environment to work there;
 switch any time via `/plugin` → reconfigure → change the URL → `/reload-plugins`,
 then sign in again (sessions are per-environment).
 
@@ -386,7 +414,12 @@ Or from a local checkout of [soleon-ai/agent-toolkit-for-soleon](https://github.
 ```
 
 (The only contents that matter at runtime are this directory's
-`contract.json`, `scripts/`, `hooks/`, and `skills/`.)
+`.claude-plugin/plugin.json`, `.mcp.json`, `contract.json`, `scripts/`, `hooks/`,
+and `skills/`.)
+
+The hooks and scripts need Python 3.9 or newer on your PATH as `python3` (or
+`python`). They use only Python's standard library, so there is nothing else to
+install.
 
 ### Getting updates without a new session
 
@@ -398,7 +431,7 @@ refresh by hand. Then, in the running session:
 | What changed | What to run |
 |---|---|
 | A skill, hook or script (a new plugin version) | `/plugin marketplace update agent-toolkit-for-soleon`, then `/reload-plugins` |
-| A new Soleon tool, or a tool's description or inputs | `/mcp` → soleon → Reconnect (the server cannot announce a changed tool list) |
+| A new Soleon tool, or a tool's description or inputs | `/mcp` → `plugin:soleon:soleon` → Reconnect (the server cannot announce a changed tool list) |
 | What an existing tool does | nothing: every call reaches the live server |
 
 In the VS Code extension, a conversation keeps the Claude Code build it was
@@ -447,8 +480,9 @@ python3 scripts/soleon_call.py get_agent @args.json --server-url https://mcp.opp
 ```
 
 It prints the tool's JSON answer, follows an agent tool call that answers
-`pending` to its end, and exits 1 on an error answer, 3 on a missing or
-rejected sign-in, 4 when the server cannot be reached.
+`pending` to its end, and exits 1 on an error answer, 2 on bad usage, 3 on a
+missing or rejected sign-in, 4 when the server cannot be reached. It calls the
+dev system unless `--server-url` or `SOLEON_MCP_URL` names another.
 
 ## Use
 

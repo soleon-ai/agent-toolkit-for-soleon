@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A Claude Code **plugin marketplace** (`agent-toolkit-for-soleon`) that connects Claude Code to the Soleon platform. It publishes **one plugin, `soleon`** (`plugins/soleon/`), pointing at a stateless HTTP MCP server (`soleon`, OAuth sign-in, ~85 tools discovered live — see `TOOLS.md`). Its `.mcp.json` pins **every** active OAuth scope family. That is deliberate and safe: scope is a *ceiling on consent*, never a role. The server lists only the tools the signed-in person's permissions allow and re-checks those permissions against the database on every call, so a token carrying every scope still cannot reach a tool its holder is not permitted to use — even by a hand-made request to a tool that was never listed. (The repo used to ship three role bundles — `observer`/`builder`/`admin` — differing only in their pins; they were collapsed into `soleon` because the pins added install friction and no protection.)
+A Claude Code **plugin marketplace** (`agent-toolkit-for-soleon`) that connects Claude Code to the Soleon platform. It publishes **`soleon`** (`plugins/soleon/`, for Claude Code) and **`soleon-chat`** (`plugins/soleon-chat/`, for claude.ai, generated from `soleon` — see the claude.ai rules below), both pointing at a stateless HTTP MCP server (`soleon`, OAuth sign-in; its tools are discovered live and number in the hundreds, differ slightly between the dev and production systems, and change often — see `TOOLS.md`, or list them with `python3 plugins/soleon/scripts/soleon_call.py --list`). Its `.mcp.json` pins **every** active OAuth scope family. That is deliberate and safe: scope is a *ceiling on consent*, never a role. The server lists only the tools the signed-in person's permissions allow and re-checks those permissions against the database on every call, so a token carrying every scope still cannot reach a tool its holder is not permitted to use — even by a hand-made request to a tool that was never listed. (The repo used to ship three role bundles — `observer`/`builder`/`admin` — differing only in their pins; they were collapsed into `soleon` because the pins added install friction and no protection.)
 
 Besides the 27 one-job **starter skills** (reading and changing agents, monitoring, releasing safely; listed in the plugin README), the larger skills are:
 
@@ -40,7 +40,7 @@ samples/ runs/ transcripts/ runs.jsonl   experiment telemetry. NEVER ships.
 
 **claude.ai rules (2026-12-04, claude.com/docs/plugins/platform-support):** claude.ai refuses a whole plugin that has a top-level `bin/` folder — that is why the scripts live in `scripts/` (moved in 1.1.0; `test_no_shipped_plugin_has_a_top_level_bin_dir`). Chat ignores an MCP server whose URL holds `${user_config.*}`, and Cowork falls back to its default (dev), so claude.ai gets its own plugin, `plugins/soleon-chat/`: the production URL written out, the same scope pin, and only the skills that call Soleon's tools (a skill folder with SKILL.md alone and nothing local in its text). It is generated from `plugins/soleon/` by `python3 harness/build_claude_ai_plugin.py`; `test_claude_ai_plugin.py` fails until you re-run it after a change to `plugins/soleon/`. A pulled agent written before 1.1.0 names `<plugin>/bin/` scripts; `soleon_pull_refresh.follow_plugin` moves it onto `scripts/` the first time it starts, even in a live checkout whose plugin folder did not change.
 
-**Rule when editing:** `plugins/soleon/` is what ships (the marketplace installs that directory only). Everything else is harness/telemetry. This boundary is enforced behaviorally by `harness/tests/test_packaging.py` — an isolation smoke test copies `plugins/soleon/` *alone* to a temp dir (with `PATH=/usr/bin:/bin`) and runs a full conversion; another test bans any reference to `harness/`, `samples/`, `preflight/`, `runs.jsonl`, `transcripts/` from inside the plugin; another asserts `plugins/` holds nothing but `soleon/` and `scope_pin.json`. The converter is asserted **stdlib-only** — do not add third-party imports to `plugins/soleon/skills/deploy-agent/assets/`.
+**Rule when editing:** `plugins/soleon/` and `plugins/soleon-chat/` are what ship (the marketplace installs those directories only; `soleon-chat` is generated, so edit `plugins/soleon/` and re-run the generator). Everything else is harness/telemetry. This boundary is enforced behaviorally by `harness/tests/test_packaging.py` — an isolation smoke test copies `plugins/soleon/` *alone* to a temp dir (with `PATH=/usr/bin:/bin`) and runs a full conversion; another test bans any reference to `harness/`, `samples/`, `preflight/`, `runs.jsonl`, `transcripts/` from inside the plugin; another asserts `plugins/` holds nothing but `soleon/`, `soleon-chat/` and `scope_pin.json`. The converter is asserted **stdlib-only** — do not add third-party imports to `plugins/soleon/skills/deploy-agent/assets/`.
 
 There must stay exactly **one** marketplace manifest (the root one, listing `soleon` and `soleon-chat`); a test keeps any nested `plugins/*/.claude-plugin/marketplace.json` deleted, since it would declare the same marketplace name.
 
@@ -111,19 +111,22 @@ Offline validation of generated output (harness):
 python3 harness/validate_offline.py <request_body.json> <ddb_projection.json>
 ```
 
-Run the full test suite (462 tests; the contract-drift/render-parity tests skip outside the monorepo, and the 27 engine-backed tests need the allium binary — bundled for darwin-arm64 only, `cargo install` elsewhere):
+Run the full test suite (960 passed and 7 skipped on 2026-12-04; the contract-drift/render-parity tests skip outside the monorepo, and the engine-backed tests — `test_engine_and_converter.py`, `test_deploy_smoke.py` and `test_packaging.py`'s isolation smoke — need the allium binary, bundled for darwin-arm64 only, `cargo install` elsewhere):
 ```bash
-~/.asdf/installs/python/3.14.2/scripts/python3 -m pytest harness/tests -o addopts=""
+uv run --no-project --python 3.14 --with pytest python -m pytest harness/tests -o addopts=""
 ```
-`-o addopts=""` bypasses the parent monorepo's xdist requirement. Any Python ≥3.10 with pytest works — the bare `python3` on this machine does not have pytest; use the asdf interpreter above (or any env where `import pytest` succeeds).
+`-o addopts=""` bypasses the parent monorepo's xdist requirement. Any Python ≥3.10 with pytest works; a bare `python3` often has no pytest, which is why the command above uses uv (it supplies Python and pytest for the run, with no install step).
 
 Run a single test file / test:
 ```bash
-~/.asdf/installs/python/3.14.2/scripts/python3 -m pytest harness/tests/test_engine_and_converter.py -o addopts=""
-~/.asdf/installs/python/3.14.2/scripts/python3 -m pytest harness/tests/test_packaging.py::test_isolation_smoke_plugin_alone_converts -o addopts=""
+uv run --no-project --python 3.14 --with pytest python -m pytest harness/tests/test_engine_and_converter.py -o addopts=""
+uv run --no-project --python 3.14 --with pytest python -m pytest harness/tests/test_packaging.py::test_isolation_smoke_plugin_alone_converts -o addopts=""
 ```
 
-Regenerate the generated artifacts after platform-source changes: see contract-as-data above.
+Regenerate the generated artifacts after platform-source changes: see contract-as-data above. Regenerate the claude.ai plugin after any change to `plugins/soleon/` (`--check` only reports drift, exit 1):
+```bash
+python3 harness/build_claude_ai_plugin.py
+```
 
 ## Developing the toolkit — the live loop
 
@@ -152,7 +155,7 @@ The prod copy (`soleon-prod`, `~/.claude/soleon-prod-marketplace`) is GENERATED 
 
 `.claude/hooks/bump-plugin-version.sh` is wired as a `PostToolUse(Edit|Write|MultiEdit)` hook. It bumps the PATCH version of the plugin when its directory changed vs `git HEAD`, once per commit-round (it skips if the working-tree version already differs from HEAD's, and skips a plugin HEAD does not have yet — its first version is a human's), and it excludes the plugin's own `plugin.json` from the diff scope so editing a version alone never triggers a bump. It writes `plugin.json` directly (not via the Edit tool), so it never re-triggers itself. No-ops silently without `jq` or git; **loudly** warns if `plugins/*/.claude-plugin/plugin.json` matches nothing (a layout change must not silently disable bumping). It runs only on Edit/Write tools, so a change made from Bash (a generator, a `git mv`) is bumped by the next Edit in that round, or by hand.
 
-Minor/major bumps stay a human decision. Do not hand-edit patch versions expecting them to stick.
+Minor/major bumps stay a human decision. Do not hand-edit patch versions expecting them to stick. `soleon-chat` takes its version from `soleon`'s `plugin.json` when the generator runs, so re-run `harness/build_claude_ai_plugin.py` after a bump.
 
 ## CI (`.github/workflows/`)
 
@@ -172,11 +175,12 @@ Resolve action SHAs yourself (`gh api repos/<owner>/<repo>/git/ref/tags/<tag>`) 
 ## Test suite intent (`harness/tests/`)
 
 The suite is deliberately paranoid — match this when adding tests:
-- `test_validator_negative.py` — proves the offline validator is **falsifiable**: ~25 mutation classes that must each be rejected. A new failure mode gets a negative test here, not a workaround.
+- `test_validator_negative.py` — proves the offline validator is **falsifiable**: more than 40 mutation classes that must each be rejected. A new failure mode gets a negative test here, not a workaround.
 - `test_packaging.py` — enforces the ship boundary behaviorally (isolation smoke + telemetry ban + stdlib-only + Python 3.9 grammar + manifest/README/frontmatter discovery surface + one-marketplace + vendored-binary provenance). Carries `EXPECTED_SKILLS`, an exact set — adding or removing a skill must update it, and a *lost* skill fails as loudly as an unexpected one.
 - `test_local_emulation_packaging.py` — every hook command resolves inside the plugin, and the plugin copied alone materializes a pulled agent whose servers and permission rule point at that copy.
 - `test_scope_pin.py` — the OAuth pin is the consent a user grants, so it gets its own guard (standalone-safe half + monorepo-only re-derivation + a positive control proving `--check` is falsifiable).
 - `test_deploy_smoke.py` — a fake `private_deploy_agent` applying the same server-mirrored contract; proves the body Step 7 sends is byte-identical to converter output, that offline-green ⇒ live-accept, and that auth (401) and the envelope trap (400) fire at the boundary. No network.
+- `test_claude_ai_plugin.py` — the committed `plugins/soleon-chat/` is exactly what the generator writes, its server is the production URL with the same scope pin, nothing local ships in it, and a hand edit is caught.
 - `test_contract_drift.py` — contract single-source-of-truth guard (monorepo-only, see above).
 - `test_engine_and_converter.py` — the deterministic core.
 
@@ -191,7 +195,7 @@ The **soul-fidelity judge** (`harness/soul_fidelity.md`) is an LLM rubric, not c
 - `config` distillation covers **model, evals, guardrails, prompt caching** (distilled then confirmed). `config.schedules` (needs a third-party cron dep that would break stdlib-only) and `config.tools` (Claude Code `tools:` are built-ins, not platform MCP refs) are **deferred** — the converter rejects `schedules` loudly.
 - Skills are **operator-supplied** bundles (Claude Code has no `skills:` frontmatter key), with one elicit per skill for the display name the platform requires.
 - Knowledge bases and MCP wiring are future capability for `deploy-agent` (though the MCP server exposes tools for both — see `TOOLS.md`).
-- `plugins/soleon/README.md` is the user-facing install/troubleshooting doc (including the scope list a test keeps equal to the pin); the root `README.md` covers the experiment framing. `TOOLS.md` is the tool reference; keep it in sync when the server's catalog changes (tools are discovered live, so a stale `TOOLS.md` is a docs bug, not a plugin bug).
+- `plugins/soleon/README.md` is the user-facing install/troubleshooting doc (including the scope list a test keeps equal to the pin); the root `README.md` is the repository overview (both plugins, install, layout, tests, contributing); `plugins/soleon-chat/README.md` is generated. `TOOLS.md` is the tool reference; keep it in sync when the server's catalog changes (tools are discovered live, so a stale `TOOLS.md` is a docs bug, not a plugin bug).
 
 ## Third-party attribution
 

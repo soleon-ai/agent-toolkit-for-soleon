@@ -65,20 +65,34 @@
     and usage. Tools are served live from the platform: install once, and new
     capabilities appear automatically.</p>
     <div class="pill-row">
-      <span class="pill">84 tools live</span>
-      <span class="pill">Cognito bearer auth</span>
+      <span class="pill">Tools served live</span>
+      <span class="pill">OAuth sign-in</span>
       <span class="pill">Claude Code plugin</span>
+      <span class="pill">claude.ai plugin</span>
     </div>
   </header>
 
   <h2>Install</h2>
+
+  <h3>Claude Code</h3>
   <pre><code>/plugin marketplace add soleon-ai/agent-toolkit-for-soleon
 /plugin install soleon@agent-toolkit-for-soleon</code></pre>
+
+  <h3>claude.ai (Chat and Cowork)</h3>
+  <p>In claude.ai: <strong>Customize &gt; Plugins &gt; Add marketplace</strong>, enter
+  <code>soleon-ai/agent-toolkit-for-soleon</code>, then install <strong>Soleon</strong>
+  (<code>soleon-chat</code>) and connect its Soleon connector. It connects to the Soleon
+  production system and carries the skills that only call Soleon's tools; local agent
+  runs and the skills that run scripts on your machine are in the Claude Code plugin.</p>
+
   <p class="muted">Sign-in is OAuth: the first request opens the flow in your browser
-  (or run <code>claude mcp login</code>). There is no token to paste. What you can see
-  and do is decided by your Soleon permissions, on every request.</p>
+  (or run <code>claude mcp login</code> in Claude Code). There is no token to paste. What
+  you can see and do is decided by your Soleon permissions, on every request.</p>
 
   <h2>Tools</h2>
+  <p class="muted">A selection. The server lists every tool your permissions allow, and the
+  list changes as Soleon adds tools; the full reference is
+  <a href="https://github.com/soleon-ai/agent-toolkit-for-soleon/blob/main/TOOLS.md">TOOLS.md</a>.</p>
 
   <h3>Agents</h3>
   <div class="card">
@@ -91,7 +105,8 @@
     <div class="tool"><code>delete_agent_draft</code><span>Discard your edit draft — the deployed config is untouched.</span></div>
     <div class="tool"><code>deploy_agent_draft</code><span>Deploy your staged draft to the dev tier via the full deploy pipeline.</span></div>
     <div class="tool"><code>sync_draft_test_chat</code><span>Materialize your draft into the test-chat sandbox and reset its session.</span></div>
-    <div class="tool"><code>promote_agent</code><span>Promote an agent's config one tier — sequential, version-bound.</span></div>
+    <div class="tool"><code>promote_agent_to_staging</code><span>Promote an agent's config from dev to staging — version-bound.</span></div>
+    <div class="tool"><code>promote_agent_to_production</code><span>Promote an agent's config from staging to prod — version-bound.</span></div>
     <div class="tool"><code>update_agent_profile</code><span>Update avatar, description, and visibility — metadata only, no deploy.</span></div>
     <div class="tool"><code>delete_agent</code><span>Delete an agent (cascades across promoted tiers).</span></div>
     <div class="tool"><code>list_agent_collaborators</code><span>Who holds a role on an agent.</span></div>
@@ -160,31 +175,31 @@
     <div class="tool"><code>list_role_change_audit</code><span>The role-change audit trail.</span></div>
   </div>
 
-  <h3>Business Center — Ideas &amp; Pipeline</h3>
+  <h3>Business Center — Ideas &amp; Tickets</h3>
   <div class="card">
-    <div class="tool"><code>list_tickets</code><span>The Ideas board with scores, votes, and comments — score-rank sorted.</span></div>
-    <div class="tool"><code>get_ticket</code><span>One idea in full: content, scores with provenance, status, links.</span></div>
-    <div class="tool"><code>create_ticket</code><span>Submit a new idea to the board.</span></div>
-    <div class="tool"><code>update_ticket</code><span>Edit an idea; status / priority / scores overrides are admin-only.</span></div>
-    <div class="tool"><code>list_ticket_comments</code><span>An idea's discussion comments with reply threading.</span></div>
-    <div class="tool"><code>add_ticket_comment</code><span>Add a comment or threaded reply to an idea.</span></div>
-    <div class="tool"><code>approve_idea</code><span>Approve an idea — decision only (admin).</span></div>
-    <div class="tool"><code>move_idea_to_preparation</code><span>Promote an idea into the pipeline: mints an in-build agent shell (admin).</span></div>
-    <div class="tool"><code>get_pipeline</code><span>The build-pipeline board, grouped by the 6 build stages.</span></div>
-    <div class="tool"><code>set_pipeline_stage</code><span>Move an agent between build stages (admin).</span></div>
+    <div class="tool"><code>list_board_ideas</code><span>The Idea board: each idea with votes, comments, scores, and the tickets made from it.</span></div>
+    <div class="tool"><code>post_idea</code><span>Post an idea (a title and a description) on the Idea board.</span></div>
+    <div class="tool"><code>convert_idea_to_ticket</code><span>Turn an idea into a new ticket linked to it (admins and builders).</span></div>
+    <div class="tool"><code>list_tickets</code><span>The tickets on the pipeline with stage, scores, votes, and comments — score-rank sorted.</span></div>
+    <div class="tool"><code>get_ticket</code><span>One ticket in full: content, scores with provenance, stage, linked agent.</span></div>
+    <div class="tool"><code>create_ticket</code><span>File a new ticket.</span></div>
+    <div class="tool"><code>update_ticket</code><span>Edit a ticket; score overrides are admin-only.</span></div>
+    <div class="tool"><code>set_ticket_stage</code><span>Move a ticket between stages: Submitted idea, Discovery, Spec, Build, Test, Launch.</span></div>
+    <div class="tool"><code>list_ticket_comments</code><span>A ticket's discussion comments with reply threading.</span></div>
+    <div class="tool"><code>add_ticket_comment</code><span>Add a comment or threaded reply to a ticket.</span></div>
   </div>
 
   <h3>Business Center — Discovery</h3>
   <div class="card">
     <div class="tool"><code>list_discovery_requests</code><span>Discovery requests: person, agent, modality, status, injected context.</span></div>
-    <div class="tool"><code>get_discovery_request</code><span>One request's full tree: materials, gaps, summary, form.</span></div>
+    <div class="tool"><code>get_discovery_request</code><span>One request's full tree: questions, materials, summary pointer, form.</span></div>
     <div class="tool"><code>create_discovery_request</code><span>Ask a person for knowledge a ticket needs — interview or form.</span></div>
     <div class="tool"><code>update_discovery_request</code><span>Edit a request's status, chat binding, or injected context.</span></div>
-    <div class="tool"><code>manage_discovery_gap</code><span>Manage a request's knowledge gaps: add, update, expand, AI-analyze.</span></div>
+    <div class="tool"><code>end_discovery_interview</code><span>End an interview now; its coverage check and summary are queued.</span></div>
+    <div class="tool"><code>manage_discovery_coverage</code><span>Check which of the owner's questions an interview answered.</span></div>
+    <div class="tool"><code>get_discovery_summary</code><span>Read a finished interview's summary as text.</span></div>
     <div class="tool"><code>list_discovery_people</code><span>The org-wide Discovery people directory.</span></div>
     <div class="tool"><code>manage_discovery_person</code><span>Create, update, or delete a directory person.</span></div>
-    <div class="tool"><code>list_stakeholders</code><span>A ticket's discovery stakeholders (bound knowledge sources).</span></div>
-    <div class="tool"><code>manage_stakeholder</code><span>Bind or unbind a stakeholder on a ticket.</span></div>
     <div class="tool"><code>list_discovery_materials</code><span>Materials for one request or a ticket's pool — metadata only.</span></div>
     <div class="tool"><code>get_material_download_link</code><span>Mint a 15-minute presigned download URL for one material file.</span></div>
   </div>
