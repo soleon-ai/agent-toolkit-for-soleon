@@ -146,36 +146,36 @@ warning and no default) and writes:
 
 Talk to it with the Agent tool (`subagent_type: "<slug>"`). It reasons on the
 local model; **every external tool runs on Soleon** through the bundled
-`bin/soleon_agent_tools_mcp.py` stdio shim (each tool under its platform name
+`scripts/soleon_agent_tools_mcp.py` stdio shim (each tool under its platform name
 and schema, executed via `call_agent_tool` with your credentials, the agent's
 tool policy and its approval gates — the subagent asks you first, then sends
 `approved: true`; the platform refuses without it). Workspace tools run locally
-via `bin/soleon_workspace_mcp.py` against the snapshot. Tool calls wait for the
+via `scripts/soleon_workspace_mcp.py` against the snapshot. Tool calls wait for the
 platform to finish — no client-side timeout, as on the platform.
 
 **Traces.** Each run of the subagent is one turn on the platform trace
 (Monitoring → Traces, Activity "Draft Agents"; the pull report links the
 view): the tool server sends every platform call with the run's
 `conversation` + `turn` ids, and the plugin's SubagentStart/SubagentStop
-hooks (`hooks/hooks.json` → `bin/soleon_turn_hooks.py`) mint the turn id and,
+hooks (`hooks/hooks.json` → `scripts/soleon_turn_hooks.py`) mint the turn id and,
 when the agent finishes, record the prompt, the answer and the locally-run
 tool calls from the subagent's transcript (`record_agent_turn`). A record
 that cannot be sent is reported as a system message, never a blocked session.
 
 **The edit loop.** Edit `SOUL.md`, `config.json`, `skills/**` or
 `evals/*.json` and the plugin's PostToolUse hook (`hooks/hooks.json` →
-`bin/soleon_draft_sync.py`) pushes the change to your Soleon draft on every
+`scripts/soleon_draft_sync.py`) pushes the change to your Soleon draft on every
 save (`patch_agent_draft`, guarded by the pulled `draftEtag`) and re-syncs the
 platform's test sandbox. A concurrent edit elsewhere is a conflict: the hook
 stops the session (exit 2) and asks — reload theirs (`/pull-agent <slug>`) or
 overwrite with yours (`pull_agent.py adopt-etag`, then save again). Nothing
 goes live; deploy with `deploy_agent_draft`. `config.json` is the nested
 config.json a deploy of your draft would ship; the hook maps it back onto the
-editor's flat fields with the platform's own table (`bin/soleon_agent_document.py`).
+editor's flat fields with the platform's own table (`scripts/soleon_agent_document.py`).
 
 **The other direction is automatic too.** When the session starts a pulled
 agent (the Agent tool naming it, or one of its helpers), the plugin's
-PreToolUse hook (`hooks/hooks.json` → `bin/soleon_pull_refresh.py`) asks the
+PreToolUse hook (`hooks/hooks.json` → `scripts/soleon_pull_refresh.py`) asks the
 platform for that agent's draft version (one `get_agent_draft` read); when it
 differs from what the last pull or save recorded — an edit in the Soleon
 editor, a save from another session — the local copy is re-pulled and
@@ -204,7 +204,7 @@ each case its share of the runtime on top of its tokens.
 
 **Progress messages and files work locally.** When the agent's Progress
 messages setting (Loop tab) is On demand, Key milestones or Verbose, a local
-run sends them the way a live turn does (`bin/soleon_progress.py`, a
+run sends them the way a live turn does (`scripts/soleon_progress.py`, a
 PostToolUse hook): after each tool call the platform is asked whether the
 person should be told something now — the agent's decision model decides and
 the agent's own model writes the message (`check_agent_progress`) — and a
@@ -228,7 +228,7 @@ platform's copy of the workspace does not have it); a file a platform tool made
 **What is NOT emulated** (platform-only, listed read-only in `config.json` and
 in the pull summary): channels, the daily token budgets, schedules, guardrails,
 online-eval sampling. The **Per Message Token Budget is enforced** the way Soleon
-enforces it (`bin/soleon_message_budget.py`, a PreToolUse hook): everything
+enforces it (`scripts/soleon_message_budget.py`, a PreToolUse hook): everything
 done for one prompt of yours — the agent's own model calls, every configured
 subagent run for it (`<slug>--<id>`, workflow members included) and every local
 integration helper — shares one allowance, and at 85% of it further tool calls
@@ -386,7 +386,7 @@ Or from a local checkout of [soleon-ai/agent-toolkit-for-soleon](https://github.
 ```
 
 (The only contents that matter at runtime are this directory's
-`contract.json`, `bin/`, `hooks/`, and `skills/`.)
+`contract.json`, `scripts/`, `hooks/`, and `skills/`.)
 
 ### Getting updates without a new session
 
@@ -406,23 +406,44 @@ opened with. If a reconnect still shows the old tools, run **Developer:
 Reload Window** and reopen the conversation.
 
 You don't have to remember any of this: the plugin checks for you
-(`bin/soleon_freshness.py`). When a newer toolkit is published, when Soleon's
+(`scripts/soleon_freshness.py`). When a newer toolkit is published, when Soleon's
 tools change after your session connected, or when a newer Claude Code build
 is installed than the one this conversation runs, the next prompt shows one
 line naming the command to run, once per change. It never runs the command
 itself, and a prompt never waits for it: the reads happen in a background
 process at most every 10 minutes.
 
+### Updating to 1.1.0: the scripts moved from `bin/` to `scripts/`
+
+claude.ai refuses any plugin with a top-level `bin/` folder, so 1.1.0 keeps the
+plugin's scripts in `scripts/`. Nothing you made is lost: your pulled agents'
+files (SOUL.md, config.json, skills, evals, workspace) and your drafts on
+Soleon are untouched. To update:
+
+1. `/plugin marketplace update agent-toolkit-for-soleon`, then **restart Claude
+   Code** (hooks are read when a session starts, so `/reload-plugins` is not
+   enough for this update).
+2. Start each pulled agent once from the project you pulled it into. The plugin
+   moves it onto `scripts/` by itself and says so ("now runs the installed
+   plugin").
+3. If a pulled agent ever says its tools did not start, run `/pull-agent <slug>`
+   again in its project.
+4. If you set up a daily knowledge-base refresh (`soleon_kb_refresh.py install`),
+   run that install command again: the scheduled task names the old folder.
+
+Sessions you leave open keep running the version they started with until you
+restart them.
+
 ### Testing a tool from a terminal
 
-`bin/soleon_call.py` calls one Soleon tool with your own Claude Code sign-in,
+`scripts/soleon_call.py` calls one Soleon tool with your own Claude Code sign-in,
 so a new tool can be tried the moment it is deployed, before any session
 reconnects:
 
 ```
-python3 bin/soleon_call.py --list --grep knowledge
-python3 bin/soleon_call.py search_knowledge_base '{"kb_id": "2ebb3c747a88", "query": "delete order"}'
-python3 bin/soleon_call.py get_agent @args.json --server-url https://mcp.oppizi.com/mcp
+python3 scripts/soleon_call.py --list --grep knowledge
+python3 scripts/soleon_call.py search_knowledge_base '{"kb_id": "2ebb3c747a88", "query": "delete order"}'
+python3 scripts/soleon_call.py get_agent @args.json --server-url https://mcp.oppizi.com/mcp
 ```
 
 It prints the tool's JSON answer, follows an agent tool call that answers
@@ -495,7 +516,7 @@ rules.
 
 | Platform | Bundled binary | Status |
 |---|---|---|
-| darwin-arm64 | `bin/allium-darwin-arm64` | ✅ shipped (built from juxt/allium-tools v3.2.4, provenance in `LICENSES/`) |
+| darwin-arm64 | `scripts/allium-darwin-arm64` | ✅ shipped (built from juxt/allium-tools v3.2.4, provenance in `LICENSES/`) |
 | darwin-x86_64 / linux-arm64 / linux-x86_64 | — | ❌ CI cross-build gap — PATH fallback applies |
 
 No bundled binary for your platform? Install the pinned engine version:

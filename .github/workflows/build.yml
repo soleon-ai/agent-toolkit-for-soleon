@@ -19,7 +19,7 @@ permissions: {}
 
 jobs:
   # The full suite needs the bundled allium engine, and the only binary this repo
-  # vendors is `bin/allium-darwin-arm64` (see plugins/soleon/README.md — other
+  # vendors is `scripts/allium-darwin-arm64` (see plugins/soleon/README.md — other
   # platforms need a `cargo install`). macos-15 runners are Apple Silicon, so the
   # bundled binary resolves exactly as it does for a real user on a supported
   # machine. Pinned rather than macos-latest: `-latest` silently moving to a

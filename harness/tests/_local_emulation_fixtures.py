@@ -9,7 +9,7 @@ from pathlib import Path
 
 BET_ROOT = Path(__file__).resolve().parents[2]
 PLUGIN = BET_ROOT / "plugins" / "soleon"
-BIN = PLUGIN / "bin"
+BIN = PLUGIN / "scripts"
 PULL_ASSETS = PLUGIN / "skills" / "pull-agent" / "assets"
 
 SLUG = "demo-agent"

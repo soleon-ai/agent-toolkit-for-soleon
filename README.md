@@ -116,7 +116,7 @@ agent-toolkit-for-soleon/
 │       ├── .claude-plugin/  manifest
 │       ├── .mcp.json        the soleon MCP server + its OAuth scope pin
 │       ├── README.md        install, usage, supported platforms, escape hatches
-│       ├── bin/             vendored allium engine (provenance in LICENSES/), the
+│       ├── scripts/             vendored allium engine (provenance in LICENSES/), the
 │       │                    local-emulation stdio MCP servers, hooks and shared
 │       │                    client (stdlib Python)
 │       ├── hooks/hooks.json saves under .soleon/agents/ → Soleon draft; each local

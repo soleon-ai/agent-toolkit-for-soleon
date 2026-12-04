@@ -1,4 +1,4 @@
-"""bin/soleon_turn_hooks.py — the SubagentStart / SubagentStop hooks.
+"""scripts/soleon_turn_hooks.py — the SubagentStart / SubagentStop hooks.
 
 One run of a pulled agent's subagent = ONE turn on the platform trace:
 `start` mints the turn id the tool server adopts; `stop` turns the subagent's

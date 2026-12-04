@@ -1,4 +1,4 @@
-"""bin/soleon_pull_refresh.py — the PreToolUse(Agent) hook that keeps a pulled
+"""scripts/soleon_pull_refresh.py — the PreToolUse(Agent) hook that keeps a pulled
 agent in step with the platform.
 
 When the session starts the pulled agent (or one of its helpers): one
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -350,10 +351,44 @@ def test_an_agent_pulled_with_an_older_plugin_moves_onto_the_running_one(tmp_pat
     assert Path(pull["pluginRoot"]).resolve() == PLUGIN.resolve()
     assert pull["draftEtag"] == OLD_ETAG
     subagent = (tmp_path / ".claude" / "agents" / "{}.md".format(SLUG)).read_text(encoding="utf-8")
-    assert str(PLUGIN / "bin") in subagent and "1.0.12" not in subagent
+    assert str(PLUGIN / "scripts") in subagent and "1.0.12" not in subagent
     # Moved once: the next start is silent again.
     rc, out, _ = _run(tmp_path, FakeClient, runner=_real_runner_with_home(tmp_path))
     assert out == ""
+
+
+def test_an_agent_on_the_old_bin_folder_moves_to_scripts_in_the_same_plugin(tmp_path):
+    """2026-12-04: the scripts moved from bin/ to scripts/ (claude.ai refuses a plugin with a top-level
+    bin/). A live checkout keeps the same plugin folder, so pluginRoot alone never shows the agent is on
+    the old layout: its subagent file does, and the first start moves it."""
+    agent_dir = _pulled(tmp_path)
+    subagent_path = tmp_path / ".claude" / "agents" / "{}.md".format(SLUG)
+    # The file materialize wrote before 1.1.0: every server under <plugin>/bin/.
+    old = subagent_path.read_text(encoding="utf-8").replace(
+        str(PLUGIN / "scripts") + os.sep, str(PLUGIN / "bin") + os.sep)
+    assert str(PLUGIN / "bin" / "soleon_newest.py") in old
+    subagent_path.write_text(old, encoding="utf-8")
+    pull = json.loads((agent_dir / "pull.json").read_text())
+    assert Path(pull["pluginRoot"]).resolve() == PLUGIN.resolve()  # same plugin folder
+    assert refresh.names_old_scripts_dir(pull)
+    FakeClient.instances.clear()
+    rc, out, _ = _run(tmp_path, FakeClient, runner=_real_runner_with_home(tmp_path))
+    assert rc == 0 and "now runs the installed plugin" in json.loads(out)["systemMessage"]
+    assert [c[0] for c in FakeClient.instances[0].calls] == ["get_agent_draft"]
+    subagent = subagent_path.read_text(encoding="utf-8")
+    assert str(PLUGIN / "scripts" / "soleon_workspace_mcp.py") in subagent
+    assert str(PLUGIN / "bin") not in subagent
+    assert not refresh.names_old_scripts_dir(json.loads((agent_dir / "pull.json").read_text()))
+    # The agent's own files are untouched by the move.
+    assert (agent_dir / "SOUL.md").is_file()
+    # Moved once: the next start is silent again.
+    rc, out, _ = _run(tmp_path, FakeClient, runner=_real_runner_with_home(tmp_path))
+    assert out == ""
+
+
+def test_names_old_scripts_dir_never_blocks_on_a_missing_file(tmp_path):
+    assert not refresh.names_old_scripts_dir({})
+    assert not refresh.names_old_scripts_dir({"subagentFile": str(tmp_path / "gone.md")})
 
 
 def test_an_older_plugin_is_left_behind_even_when_the_platform_is_unreachable(tmp_path):

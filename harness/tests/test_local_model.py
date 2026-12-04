@@ -1,6 +1,6 @@
 """A pulled agent's code-run model calls are answered LOCALLY (headless Claude
 Code), never by the platform model — USER 2026-11-17: "Testing locally should
-never call Bedrock, ever." Covers bin/soleon_local_model.py and the poll loop
+never call Bedrock, ever." Covers scripts/soleon_local_model.py and the poll loop
 that hands the platform's `model_requests` to it (soleon_mcp_client.await_control)."""
 from __future__ import annotations
 
