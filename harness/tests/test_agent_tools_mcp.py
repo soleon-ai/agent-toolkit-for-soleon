@@ -514,7 +514,7 @@ def _runner(tmp_path, answer=None, calls=None, **kw):
         return answer if answer is not None else _Proc(json.dumps(
             {"type": "result", "subtype": "success", "is_error": False, "result": "3 unread from investors"}))
     return shim.LocalWorkerRunner(slug=SLUG, tools_path=str(tmp_path / "tools.json"),
-                                  server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet",
+                                  server_url="https://mcp-dev.soleon.ai/mcp", model="sonnet",
                                   binary="/opt/claude", runner=fake_run, **kw), calls
 
 
@@ -554,7 +554,7 @@ def test_a_worker_can_receive_a_full_platform_result(tmp_path, monkeypatch):
         seen.append(opts.get("env") or {})
         return _Proc(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "ok"}))
     runner = shim.LocalWorkerRunner(slug=SLUG, tools_path=str(tmp_path / "tools.json"),
-                                    server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet",
+                                    server_url="https://mcp-dev.soleon.ai/mcp", model="sonnet",
                                     binary="/opt/claude", runner=fake_run)
     monkeypatch.delenv("MAX_MCP_OUTPUT_TOKENS", raising=False)
     _server(tmp_path, runner).call("mcp_gmail_read", {"prompt": "read the notes"})
@@ -600,7 +600,7 @@ def test_a_long_worker_prompt_reaches_the_cli_in_a_file(tmp_path):
         return _Proc(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "done"}))
     (tmp_path / "config.json").write_text(json.dumps({"loop": {"tokenBudgetEnabled": False}}))
     runner = shim.LocalWorkerRunner(slug=SLUG, tools_path=str(tmp_path / "tools.json"),
-                                    server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet",
+                                    server_url="https://mcp-dev.soleon.ai/mcp", model="sonnet",
                                     binary="/opt/claude", runner=fake_run)
     prompt = "You run code. " + "A rule of the sandbox. " * 4000          # ~92,000 characters
     long_wrapper = dict(WRAPPER, localWorker=dict(WRAPPER["localWorker"], prompt=prompt))
@@ -783,7 +783,7 @@ def _delegate_runner(tmp_path, calls, **kw):
                                  "result": "brief with 3 checked sources"}))
     return shim.LocalDelegateRunner(delegates=shim.load_delegates(str(tmp_path)), slug=SLUG,
                                     tools_path=str(tmp_path / "tools.json"),
-                                    server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet",
+                                    server_url="https://mcp-dev.soleon.ai/mcp", model="sonnet",
                                     binary="/opt/claude", runner=fake_run, **kw)
 
 
@@ -859,7 +859,7 @@ def test_a_managers_server_publishes_exactly_its_members(tmp_path):
     shim.serve = lambda server: orig(server, stdin=stdin, stdout=stdout)
     try:
         rc = shim.main(["--slug", SLUG, "--tools", str(tmp_path / "tools.json"), "--server-url",
-                        "https://mcp-dev.oppizi.com/mcp", "--only", "", "--delegates",
+                        "https://mcp-dev.soleon.ai/mcp", "--only", "", "--delegates",
                         "subagent_research,subagent_writer"])
     finally:
         shim.serve = orig
@@ -878,7 +878,7 @@ def test_the_agents_server_offers_only_the_offered_delegates(tmp_path):
     shim.serve = lambda server: orig(server, stdin=stdin, stdout=stdout)
     try:
         assert shim.main(["--slug", SLUG, "--tools", str(tmp_path / "tools.json"),
-                          "--server-url", "https://mcp-dev.oppizi.com/mcp"]) == 0
+                          "--server-url", "https://mcp-dev.soleon.ai/mcp"]) == 0
     finally:
         shim.serve = orig
     names = {t["name"] for t in json.loads(stdout.getvalue().decode().splitlines()[0])["result"]["tools"]}
@@ -889,7 +889,7 @@ def test_an_unknown_delegate_id_fails_loud(tmp_path):
     (tmp_path / "tools.json").write_text(json.dumps(tools_envelope()))
     (tmp_path / "delegates.json").write_text(json.dumps({"schemaVersion": 1, "delegates": DELEGATES}))
     assert shim.main(["--slug", SLUG, "--tools", str(tmp_path / "tools.json"), "--server-url",
-                      "https://mcp-dev.oppizi.com/mcp", "--only", "", "--delegates", "subagent_nope"]) == 2
+                      "https://mcp-dev.soleon.ai/mcp", "--only", "", "--delegates", "subagent_nope"]) == 2
 
 
 def test_a_delegate_call_needs_a_task(tmp_path):

@@ -574,23 +574,48 @@ def test_the_plan_carries_a_link_to_the_new_agent_on_the_agents_page():
     """Everything the person still has to do — connect an account, watch a run,
     change anything — happens on the Agents page, so finishing without the URL
     made them go and find it."""
-    links = ca.plan(_brief(), "https://mcp-dev.oppizi.com/mcp")["links"]
-    assert links["agent"] == "https://soleon-dev.oppizi.com/agents/investor-inbox/edit?env=dev"
-    assert links["agents"] == "https://soleon-dev.oppizi.com/agents?env=dev"
+    links = ca.plan(_brief(), "https://mcp-dev.soleon.ai/mcp")["links"]
+    assert links["agent"] == "https://app-dev.soleon.ai/agents/investor-inbox/edit?env=dev"
+    assert links["agents"] == "https://app-dev.soleon.ai/agents?env=dev"
 
 
 def test_the_link_follows_the_server_the_toolkit_is_talking_to():
     """The SPA host and the MCP host are the same env under two names. A toolkit
     pointed at prod handing out a dev link would send the person to another
     deployment entirely."""
-    prod = ca.soleon_links("https://mcp.oppizi.com/mcp", "investor-inbox")
-    assert prod["agent"].startswith("https://soleon.oppizi.com/agents/investor-inbox/edit")
-    branch = ca.soleon_links("https://mcp-ahp-889.oppizi.com/mcp", "x")
-    assert branch["agents"].startswith("https://soleon-ahp-889.oppizi.com/agents")
+    prod = ca.soleon_links("https://mcp.soleon.ai/mcp", "investor-inbox")
+    assert prod["agent"].startswith("https://app.soleon.ai/agents/investor-inbox/edit")
+    branch = ca.soleon_links("https://mcp-ahp-889.soleon.ai/mcp", "x")
+    assert branch["agents"].startswith("https://app-ahp-889.soleon.ai/agents")
     # The base domain is a parameter of the platform's own rule (client installs
-    # carry their own), so it is derived too rather than pinned to oppizi.com.
+    # carry their own), so it is derived too rather than pinned to soleon.ai.
     other = ca.soleon_links("https://mcp-dev.acme.example/mcp", "x")
     assert other["agent"].startswith("https://soleon-dev.acme.example/agents/x/edit")
+
+
+@pytest.mark.parametrize("server_url, agents", [
+    ("https://mcp.oppizi.com/mcp", "https://soleon.oppizi.com/agents?env=dev"),
+    ("https://mcp-dev.oppizi.com/mcp", "https://soleon-dev.oppizi.com/agents?env=dev"),
+    ("https://mcp-ahp-889.oppizi.com/mcp", "https://soleon-ahp-889.oppizi.com/agents?env=dev"),
+])
+def test_an_old_oppizi_com_server_still_gets_its_own_old_site(server_url, agents):
+    """While the platform moves to soleon.ai, the old toolkit addresses keep
+    serving, and a person who set `server_url` to one of them is still working
+    against that deployment: the link must be that deployment's old site name,
+    never the new soleon.ai one (which may not exist yet)."""
+    assert ca.soleon_links(server_url, "x")["agents"] == agents
+
+
+@pytest.mark.parametrize("server_url, agents", [
+    ("https://mcp.soleon.ai/mcp", "https://app.soleon.ai/agents?env=dev"),
+    ("https://mcp-dev.soleon.ai/mcp", "https://app-dev.soleon.ai/agents?env=dev"),
+    ("https://mcp-sparta.soleon.ai/mcp", "https://app-sparta.soleon.ai/agents?env=dev"),
+    ("https://MCP-Dev.Soleon.AI/mcp", "https://app-dev.soleon.ai/agents?env=dev"),
+])
+def test_a_soleon_ai_server_gets_the_clean_app_site_name(server_url, agents):
+    """On soleon.ai the site is `app[-{env}]`, not `soleon[-{env}]`
+    (`soleon-dev.soleon.ai` does not exist)."""
+    assert ca.soleon_links(server_url, "x")["agents"] == agents
 
 
 @pytest.mark.parametrize("url", [
