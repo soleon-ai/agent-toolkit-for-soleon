@@ -33,10 +33,13 @@ Where the numbers come from (each verified against Claude Code 2.1.x):
 The ledger (`<agent dir>/.local-budget.json`) holds each live message's state
 — see `Ledger` for what a message covers.
 
-Not mirrored: Soleon can lower the wind-down point for a simple request (its
-per-turn "soft budget" comes from a complexity estimate this run cannot
-reproduce). Locally the wind-down sits at the full budget's 85%, the most any
-Soleon turn gets — so a local run never refuses what Soleon would allow.
+The budget a local run works to is Soleon's WORKING budget at its most: the
+Per Message Token Budget scaled by the agent's effort ceiling (`working_budget`;
+a Swift ceiling gives 60%), the level Soleon raises a turn's soft budget to
+once. Not mirrored: Soleon can lower the wind-down point for a simple request
+(its per-turn "soft budget" comes from a complexity estimate this run cannot
+reproduce), so a local run never refuses what Soleon would allow, and winds
+down where the biggest Soleon turn would.
 
 Hooks:
     python3 soleon_message_budget.py agent-pretool          # plugin PreToolUse
@@ -93,8 +96,9 @@ EXTRACTION_FILE = ".local-extraction.json"
 def budget_of(agent_dir: Path) -> int:
     """The budget the agent works to now: an extraction job's own budget while
     it runs one (the platform enforces the source's ``tokenBudgetMax`` on an
-    extraction, never the agent's per-message setting), else its Per Message
-    Token Budget. 0 (no budget) while it runs a job whose budget the person
+    extraction, never the agent's per-message setting), else what its Per
+    Message Token Budget allows one message at its effort ceiling
+    (`working_budget`). 0 (no budget) while it runs a job whose budget the person
     waived (`prepare-extractor --waive-budget`, approved through `waiver_gate`)."""
     try:
         job = json.loads((agent_dir / EXTRACTION_FILE).read_text(encoding="utf-8"))
@@ -106,9 +110,47 @@ def budget_of(agent_dir: Path) -> int:
     except (OSError, ValueError):
         pass
     try:
-        return message_budget(json.loads((agent_dir / "config.json").read_text(encoding="utf-8")))
+        config = json.loads((agent_dir / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return DEFAULT_LIMIT
+    return working_budget(config)
+
+
+#: shared/effort_contract.py STOPS / DEFAULT, and shared/token_budget.py
+#: `_SOFT_BUDGET_BAND_MULT` (indexed by the stop).
+EFFORT_STOPS = ("swift", "balanced", "thorough", "exhaustive")
+EFFORT_DEFAULT = "balanced"
+BAND_BUDGET_MULT = (0.6, 1.0, 1.3, 1.6)
+
+
+def effort_ceiling(config: Any) -> str:
+    """The agent's effort ceiling, resolved like `effort_contract.resolve_effort`
+    over `loop.effort`: an unknown stop falls back (default → `balanced`,
+    ceiling → the default), and a ceiling below the default is the default."""
+    loop = config.get("loop") if isinstance(config, dict) and isinstance(config.get("loop"), dict) else {}
+    raw = loop.get("effort") if isinstance(loop.get("effort"), dict) else {}
+
+    def stop(value: Any, fallback: str) -> str:
+        value = value.strip().lower() if isinstance(value, str) else ""
+        return value if value in EFFORT_STOPS else fallback
+
+    default = stop(raw.get("default"), EFFORT_DEFAULT)
+    ceiling = stop(raw.get("ceiling"), default)
+    return ceiling if EFFORT_STOPS.index(ceiling) >= EFFORT_STOPS.index(default) else default
+
+
+def working_budget(config: Any) -> int:
+    """The most one Soleon turn of this agent may spend before it winds down:
+    the Per Message Token Budget scaled by its effort ceiling's band, as the
+    loop's one raise of the soft budget allows (`loop._soft_budget_ceiling_target`
+    = `soft_budget_for(hard, 1.0, ceiling level)`). A Swift ceiling gives 60% of
+    the budget: Flyer Builder (1,500,000, Swift) wound down on Soleon at about
+    780,000 while the local run's line sat at 1,275,000 (2026-12-05). 0 = off."""
+    hard = message_budget(config)
+    if hard <= 0:
+        return hard
+    mult = BAND_BUDGET_MULT[EFFORT_STOPS.index(effort_ceiling(config))]
+    return int(round(hard * max(0.05, min(1.0, mult))))
 
 
 def wind_down_at(budget: int) -> int:
@@ -471,8 +513,9 @@ def spent(state: Dict[str, Any]) -> int:
 def refusal(used: int, budget: int, *, who: str, helper: bool = False) -> str:
     text = (
         "per-message token budget exhausted: used={used} budget={budget} — this message has used "
-        "{used:,} of its {budget:,}-token Per Message Token Budget (the agent, its subagents and every "
-        "helper share it), and Soleon stops tool use at {pct}% of it. Do not call any more tools: {who} "
+        "{used:,} of the {budget:,} tokens its Per Message Token Budget allows one message at its effort "
+        "ceiling (the agent, its subagents and every helper share it), and Soleon stops tool use at "
+        "{pct}% of it. Do not call any more tools: {who} "
         "must answer now from what it has already gathered, and say plainly what it could not get to."
     ).format(used=used, budget=budget, pct=int(WIND_DOWN_FRACTION * 100), who=who)
     if helper:
@@ -489,7 +532,7 @@ def waiver_request(used: int, budget: int, *, extraction: bool, who: str) -> str
     (`claude -p`) Claude Code denies the call and the model reads this text
     instead, so it also says what to do when refused."""
     what, scope = (("extraction job's token budget", "extraction job") if extraction
-                   else ("Per Message Token Budget", "message"))
+                   else ("Per Message Token Budget at its effort ceiling", "message"))
     return (
         "Soleon token budget: this {scope} has used {used:,} of its {budget:,}-token {what} "
         "(used={used} budget={budget}; the agent, its subagents and every helper share it), and "

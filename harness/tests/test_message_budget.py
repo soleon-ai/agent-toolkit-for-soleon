@@ -140,8 +140,41 @@ def test_at_the_wind_down_point_a_tool_call_is_refused_and_says_why(tmp_path, ca
     assert rc == 0 and decision["permissionDecision"] == "deny"
     reason = decision["permissionDecisionReason"]
     assert reason.startswith("per-message token budget exhausted: used=85000 budget=100000")
-    assert "85,000 of its 100,000-token Per Message Token Budget" in reason
+    assert "85,000 of the 100,000 tokens its Per Message Token Budget allows" in reason
     assert "answer now" in reason
+
+
+# --- the effort ceiling caps one message, as on Soleon --------------------------
+
+@pytest.mark.parametrize("effort,expected", [
+    (None, 1_500_000),                                          # no effort = balanced, the whole budget
+    ({"default": "swift", "ceiling": "swift"}, 900_000),         # Flyer Builder: 60%
+    ({"default": "swift", "ceiling": "balanced"}, 1_500_000),    # the CEILING decides
+    ({"default": "thorough"}, 1_500_000),                        # never above the budget
+    ({"default": "balanced", "ceiling": "swift"}, 1_500_000),    # a ceiling below the default is the default
+    ({"default": "Swift ", "ceiling": "bogus"}, 900_000),        # an unknown ceiling falls back to the default
+])
+def test_the_working_budget_follows_the_effort_ceiling_like_soleons_loop(effort, expected):
+    """Soleon raises a turn's soft budget at most once, to `soft_budget_for(hard, 1.0, ceiling)`:
+    the budget times its band's multiplier (Swift 0.6). Flyer Builder (1,500,000, Swift) wound
+    down on Soleon at about 780,000 while the local line sat at 1,275,000 (2026-12-05)."""
+    loop = {"tokenBudget": 1_500_000}
+    if effort is not None:
+        loop["effort"] = effort
+    assert mb.working_budget({"loop": loop}) == expected
+
+
+def test_a_swift_agent_winds_down_where_soleon_does(tmp_path, capsys):
+    agent_dir = _pulled(tmp_path, budget=1_500_000)
+    (agent_dir / "config.json").write_text(json.dumps(
+        {"loop": {"tokenBudget": 1_500_000, "effort": {"default": "swift", "ceiling": "swift"}}}))
+    assert mb.budget_of(agent_dir) == 900_000
+    _agent_spend(tmp_path, 764_000)
+    assert _run_agent_hook(_hook(tmp_path), capsys) == (0, "")
+    _agent_spend(tmp_path, 765_000)
+    decision = json.loads(_run_agent_hook(_hook(tmp_path), capsys)[1])["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "used=765000 budget=900000" in decision["permissionDecisionReason"]
 
 
 def test_helpers_spend_counts_against_the_agents_message(tmp_path, capsys):

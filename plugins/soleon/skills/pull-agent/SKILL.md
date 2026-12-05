@@ -251,7 +251,9 @@ From the script's JSON summary tell the user, in plain words:
    sampling — with the values from `notEmulated`. The **Per Message Token
    Budget IS enforced** (`messageBudget`, 0 = off): everything done for one
    prompt — the agent, each configured subagent run for it (workflow members
-   included) and every integration helper — shares it, and at 85% of it —
+   included) and every integration helper — shares it. One Soleon turn may
+   spend only the budget scaled by the agent's effort ceiling
+   (`messageWorkingBudget`; 60% of it for Swift), and at 85% of that —
    Soleon's wind-down point — Claude Code asks the person to approve the next
    tool call. Approving waives the budget for the rest of that message (a
    local run spends no Soleon tokens); refusing makes each answer from what it
