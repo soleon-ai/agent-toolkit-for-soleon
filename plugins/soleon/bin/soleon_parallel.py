@@ -146,6 +146,17 @@ BATCH_MAX_CHARS = 180_000
 _BATCH_DEFAULT_NEXT = ("Read error/detail; fix the call (or ask the person, for "
                        "approval_required) and retry.")
 
+#: The calls Soleon's queue gives their own lanes (agent-infra lambda/data_invoke/local_call_verbs.py
+#: `_SLOW_LOCAL_TOOLS`, `_slow_local_call`): a sandbox code run, a browser call, an approval. Every other call of
+#: a local conversation rides the developer's ONE fast lane, a FIFO group that runs one request at a time.
+SLOW_TOOLS = frozenset({"write_and_run_code", "run_code_file", "approve_pending_action"})
+
+
+def slow_call(name: Any) -> bool:
+    """True for a call Soleon queues on a slow lane (`_slow_local_call`)."""
+    n = name if isinstance(name, str) else ""
+    return n in SLOW_TOOLS or n.startswith("browser_") or "code_execution" in n
+
 
 def split_batch(envelope: Any, count: int) -> List[Any]:
     """The answer of each call of a finished `call_agent_tools`, shaped exactly
@@ -186,7 +197,18 @@ class PlatformBatcher:
     approved, conversation, turn, ...). `send_one(call)` and
     `send_batch(calls)` make the request and follow it to its end (polling
     included); `send_batch` raises `BatchUnsupported` when the platform has no
-    such op, and the calls then go one by one from then on."""
+    such op, and the calls then go one by one from then on.
+
+    Claude Code starts each call as soon as the model has written it, so a
+    step's calls arrive about half a second apart, not within the window. A
+    quick call (`slow_call` false) that arrives while another quick call of
+    the turn is on Soleon therefore waits for it and goes with every other
+    call that arrived meanwhile, as ONE request: Soleon's fast lane would run
+    them one at a time anyway, about 1.2 s each (Pluto 2026-12-06: four notes
+    of a step came back 2.8, 3.7, 4.6 and 5.8 s after they were written; a
+    read_file spent 0.26 s being dispatched, 0.6 s in InvokeAgentRuntime).
+    A slow call never shares a request with quick ones: the request would
+    take a slow lane and its notes would wait for the build."""
 
     def __init__(self, send_one: Callable[[Dict[str, Any]], Any],
                  send_batch: Callable[[List[Dict[str, Any]]], Any],
@@ -197,6 +219,8 @@ class PlatformBatcher:
         self._log = log
         self._lock = threading.Lock()
         self._pending: List[Dict[str, Any]] = []
+        #: the turn's quick calls waiting for the request on Soleon to finish, by `_key`
+        self._fast: Dict[tuple, List[Dict[str, Any]]] = {}
         self._supported = True
 
     @staticmethod
@@ -209,18 +233,48 @@ class PlatformBatcher:
         if not self._supported or call.get("approved") or any(k.startswith("extraction") for k in call):
             return self._send_one(call)
         slot = {"call": call, "done": threading.Event(), "answer": None, "error": None}
-        with self._lock:
-            self._pending.append(slot)
-            leader = len(self._pending) == 1
-        if leader:
-            time.sleep(self._window_s)
+        if slow_call(call.get("name")):
             with self._lock:
-                group, self._pending = self._pending, []
-            self._flush(group)
+                self._pending.append(slot)
+                leader = len(self._pending) == 1
+            if leader:
+                time.sleep(self._window_s)
+                with self._lock:
+                    group, self._pending = self._pending, []
+                self._flush(group)
+        else:
+            key = self._key(call)
+            with self._lock:
+                queue = self._fast.get(key)
+                start = queue is None
+                if start:
+                    queue = self._fast[key] = []
+                queue.append(slot)
+            if start:
+                threading.Thread(target=self._drain, args=(key,), daemon=True, name="fast-lane").start()
         slot["done"].wait()
         if slot["error"] is not None:
             raise slot["error"]
         return slot["answer"]
+
+    def _drain(self, key: tuple) -> None:
+        """Send the turn's quick calls, one request at a time, each holding every call that arrived while the
+        one before it was on Soleon; ends when none is waiting."""
+        time.sleep(self._window_s)
+        while True:
+            with self._lock:
+                group = self._fast.get(key) or []
+                if not group:
+                    self._fast.pop(key, None)
+                    return
+                self._fast[key] = []
+            try:
+                self._flush(group)
+            except Exception as exc:  # noqa: BLE001 — every waiting call must get an answer, and the lane go on
+                for s in group:
+                    if not s["done"].is_set():
+                        s["error"] = exc
+                        s["done"].set()
 
     @staticmethod
     def _chunks(slots: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:

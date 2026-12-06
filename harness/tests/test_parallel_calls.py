@@ -401,6 +401,89 @@ def test_a_failed_batch_fails_every_call_of_it():
     assert errors == ["down", "down"]
 
 
+def test_quick_calls_written_while_one_is_on_soleon_go_together_in_the_next_request():
+    """Claude Code starts each call once the model has written it, ~0.5 s apart; Soleon's fast lane runs one
+    request at a time. The calls that arrive while one is in flight go as ONE request, not one by one."""
+    sent = []
+    release = threading.Event()
+
+    def one(c):
+        sent.append([c["name"]])
+        if c["name"] == "first":
+            release.wait(5)
+        return {"state": "done", "n": c["name"]}
+
+    def batch(calls):
+        sent.append(sorted(c["name"] for c in calls))
+        return _done([{"tool": c["name"]} for c in calls])
+    b = par.PlatformBatcher(one, batch, window_s=0.01)
+    answers = {}
+
+    def go(name):
+        answers[name] = b.run(_call(name))
+    first = threading.Thread(target=go, args=("first",))
+    first.start()
+    time.sleep(0.1)  # the first call is on Soleon
+    later = [threading.Thread(target=go, args=(n,)) for n in ("note1", "note2", "read")]
+    for th in later:
+        th.start()
+        time.sleep(0.05)  # written apart, as the model writes them
+    release.set()
+    for th in [first] + later:
+        th.join(5)
+    assert sent == [["first"], ["note1", "note2", "read"]]
+    assert answers["first"] == {"state": "done", "n": "first"}
+    assert answers["note2"]["result"] == {"tool": "note2"}
+
+
+def test_a_quick_calls_answer_is_not_held_for_the_calls_queued_behind_it():
+    gates = {"first": threading.Event(), "next": threading.Event()}
+    sent = []
+
+    def one(c):
+        sent.append(c["name"])
+        gates[c["name"]].wait(5)
+        return {"state": "done", "n": c["name"]}
+    b = par.PlatformBatcher(one, lambda calls: pytest.fail("one call each"), window_s=0.01)
+    got = {}
+    th1 = threading.Thread(target=lambda: got.update(first=b.run(_call("first"))))
+    th1.start()
+    time.sleep(0.1)
+    th2 = threading.Thread(target=lambda: got.update(next=b.run(_call("next"))))
+    th2.start()
+    time.sleep(0.1)
+    assert sent == ["first"]  # next waits for the request on Soleon
+    gates["first"].set()
+    th1.join(5)
+    assert got["first"] == {"state": "done", "n": "first"}
+    time.sleep(0.1)
+    assert sent == ["first", "next"] and "next" not in got  # first answered while next is on Soleon
+    gates["next"].set()
+    th2.join(5)
+    assert got["next"] == {"state": "done", "n": "next"}
+
+
+def test_a_slow_call_never_shares_a_request_with_quick_calls():
+    """A request holding a code run takes a slow lane on Soleon: a note in it would wait for the build."""
+    sent = []
+
+    def batch(calls):
+        sent.append(sorted(c["name"] for c in calls))
+        return _done([{"tool": c["name"]} for c in calls])
+    b = par.PlatformBatcher(lambda c: sent.append([c["name"]]) or {"state": "done"}, batch, window_s=0.05)
+    _run_together(b, [_call("write_file"), _call("run_code_file"), _call("read_file"),
+                      _call("browser_navigate")])
+    assert sorted(sent) == [["browser_navigate", "run_code_file"], ["read_file", "write_file"]]
+
+
+@pytest.mark.parametrize("name,slow", [("run_code_file", True), ("write_and_run_code", True),
+                                       ("approve_pending_action", True), ("browser_screenshot", True),
+                                       ("mcp_code_execution_run", True), ("write_file", False),
+                                       ("web_fetch", False), ("read_skill", False), (None, False)])
+def test_slow_call_mirrors_soleons_lanes(name, slow):
+    assert par.slow_call(name) is slow
+
+
 def test_split_batch_answers_a_whole_batch_failure_to_every_call():
     err = {"status": 200, "state": "error", "error": "internal_error", "detail": "x"}
     assert par.split_batch(err, 3) == [err, err, err]
