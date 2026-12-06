@@ -463,6 +463,38 @@ def test_a_quick_calls_answer_is_not_held_for_the_calls_queued_behind_it():
     assert got["next"] == {"state": "done", "n": "next"}
 
 
+def test_a_call_waiting_for_soleon_holds_no_fan_out_place():
+    """At swift (fan-out 2) a step's reads went one request each: one on Soleon, one waiting to join the next
+    request, the rest waiting for a place. Soleon applies the fan-out to the request it runs, so a call waiting
+    for Soleon gives its place up and the step's other calls join one request."""
+    sent = []
+    release = threading.Event()
+
+    def one(c):
+        sent.append([c["name"]])
+        release.wait(5)
+        return {"state": "done"}
+
+    def batch(calls):
+        sent.append(sorted(c["name"] for c in calls))
+        return _done([{"tool": c["name"]} for c in calls])
+    b = par.PlatformBatcher(one, batch, window_s=0.01)
+    out = []
+    calls = par.ParallelCalls(out.append, limit=2)
+
+    def handle(msg):
+        b.run(_call(msg["params"]["name"]))
+        return {"jsonrpc": "2.0", "id": msg["id"], "result": {}}
+    calls.submit(_msg(0, name="r0"), handle)
+    time.sleep(0.1)
+    for i in range(1, 6):
+        calls.submit(_msg(i, name="r{}".format(i)), handle)
+    time.sleep(0.2)
+    release.set()
+    calls.join(5)
+    assert sent == [["r0"], ["r1", "r2", "r3", "r4", "r5"]] and len(out) == 6
+
+
 def test_a_slow_call_never_shares_a_request_with_quick_calls():
     """A request holding a code run takes a slow lane on Soleon: a note in it would wait for the build."""
     sent = []

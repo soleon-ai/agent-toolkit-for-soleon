@@ -20,6 +20,7 @@ Locally two things stood in the way, and both are needed:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -66,6 +67,30 @@ def mark_concurrent(tool: Dict[str, Any]) -> Dict[str, Any]:
     return dict(tool, annotations=dict(tool.get("annotations") or {}, readOnlyHint=True))
 
 
+#: The fan-out place the current call thread holds (`ParallelCalls`), so `platform_wait` can give it up.
+_thread = threading.local()
+
+
+@contextlib.contextmanager
+def platform_wait():
+    """While a call waits for Soleon it holds no fan-out place here. Soleon applies the agent's fan-out to each
+    request it runs (agent-infra containers/shared/local_control.py `call_tools`, `fanout_limit`), and a place
+    held here while the call waited kept the step's other calls from reaching the batcher at all: at swift (2)
+    one call was on Soleon, one waited to join the next request, and the rest waited for a place, so a step's
+    reads went one request each (Pluto 2026-12-06: four reads of one step, 1.7-1.9 s apiece, in a row)."""
+    place = getattr(_thread, "place", None)
+    if place is None:
+        yield
+        return
+    _thread.place = None
+    place.release()
+    try:
+        yield
+    finally:
+        place.acquire()
+        _thread.place = place
+
+
 class ParallelCalls:
     """`submit(msg, handle)` runs `handle(msg)` on its own thread and writes
     the answer with `write(resp)`. At most `limit` run at once; a call waits
@@ -83,6 +108,7 @@ class ParallelCalls:
     def submit(self, msg: Dict[str, Any], handle: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]) -> None:
         params = msg.get("params") or {}
         name = str(params.get("name") or "")
+        _trace("received", [{"name": name}])
         path = file_path_of(name, params.get("arguments"))
         with self._lock:
             before = self._last_write.get(path) if path else None
@@ -101,7 +127,11 @@ class ParallelCalls:
             if before is not None:
                 before.wait()
             with self._places:
-                resp = handle(msg)
+                _thread.place = self._places
+                try:
+                    resp = handle(msg)
+                finally:
+                    _thread.place = None
         except Exception as exc:  # noqa: BLE001 — one bad call must not kill the server
             self._log("internal error on {}: {}".format(msg.get("method"), type(exc).__name__))
             resp = {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": str(exc)}}
@@ -150,6 +180,28 @@ _BATCH_DEFAULT_NEXT = ("Read error/detail; fix the call (or ask the person, for 
 #: `_SLOW_LOCAL_TOOLS`, `_slow_local_call`): a sandbox code run, a browser call, an approval. Every other call of
 #: a local conversation rides the developer's ONE fast lane, a FIFO group that runs one request at a time.
 SLOW_TOOLS = frozenset({"write_and_run_code", "run_code_file", "approve_pending_action"})
+
+
+#: When set, every platform call's arrival, request and answer is appended to this file (one JSON line each,
+#: with wall-clock time), to see how a run's calls reach Soleon. Off by default. A tool server started by an app
+#: does not inherit the shell's environment, so a file `batch-trace.on` beside TRACE_DEFAULT turns it on too.
+TRACE_ENV = "SOLEON_BATCH_TRACE"
+TRACE_DEFAULT = os.path.join(os.path.expanduser("~"), ".claude", "soleon", "batch-trace.jsonl")
+_trace_lock = threading.Lock()
+
+
+def _trace(event: str, calls: List[Dict[str, Any]]) -> None:
+    path = os.environ.get(TRACE_ENV) or (
+        TRACE_DEFAULT if os.path.exists(os.path.join(os.path.dirname(TRACE_DEFAULT), "batch-trace.on")) else None)
+    if not path:
+        return
+    line = json.dumps({"t": round(time.time(), 3), "pid": os.getpid(), "event": event,
+                       "names": [str(c.get("name")) for c in calls]})
+    try:
+        with _trace_lock, open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass  # a trace that cannot be written changes nothing about the call
 
 
 def slow_call(name: Any) -> bool:
@@ -228,6 +280,14 @@ class PlatformBatcher:
         return tuple(call.get(k) for k in ("slug", "app_env", "conversation", "turn"))
 
     def run(self, call: Dict[str, Any]) -> Any:
+        _trace("arrive", [call])
+        try:
+            with platform_wait():
+                return self._run(call)
+        finally:
+            _trace("answered", [call])
+
+    def _run(self, call: Dict[str, Any]) -> Any:
         # An approved call, or one made under an extraction job, is the
         # person's yes or a job's own op: it goes alone, as before.
         if not self._supported or call.get("approved") or any(k.startswith("extraction") for k in call):
@@ -317,6 +377,7 @@ class PlatformBatcher:
                 t.join()
 
     def _send(self, slots: List[Dict[str, Any]]) -> None:
+        _trace("send", [s["call"] for s in slots])
         try:
             if len(slots) == 1 or not self._supported:
                 for s in slots:
@@ -491,6 +552,10 @@ class RemoteBatcher:
             return None
 
     def run(self, call: Dict[str, Any]) -> Any:
+        with platform_wait():
+            return self._run(call)
+
+    def _run(self, call: Dict[str, Any]) -> Any:
         import socket
         b = self._broker()
         if b is None:
