@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "i=$(cat); case \"$i\" in *'\"agent_id\"'*|*waive-budget*|*SOLEON_KB_BUDGET_WAIVED*) ;; *) exit 0 ;; esac; p=python3; \"$p\" -c \"\" 2>/dev/null || p=python; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_message_budget.py\" agent-pretool",
+            "command": "i=$(cat); case \"$i\" in *'\"agent_id\"'*|*waive-budget*|*SOLEON_KB_BUDGET_WAIVED*) ;; *) exit 0 ;; esac; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_message_budget.py\" agent-pretool",
             "timeout": 10
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "i=$(cat); case \"$i\" in *'\"subagent_type\"'*) ;; *) exit 0 ;; esac; [ -d \"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents\" ] || exit 0; p=python3; \"$p\" -c \"\" 2>/dev/null || p=python; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_pull_refresh.py\"",
+            "command": "i=$(cat); case \"$i\" in *'\"subagent_type\"'*) ;; *) exit 0 ;; esac; [ -d \"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents\" ] || exit 0; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_pull_refresh.py\"",
             "timeout": 300
           }
         ]
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "i=$(cat); case \"$i\" in *'\"subagent_type\"'*) ;; *) exit 0 ;; esac; [ -d \"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents\" ] || exit 0; p=python3; \"$p\" -c \"\" 2>/dev/null || p=python; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_turn_hooks.py\" capture",
+            "command": "i=$(cat); case \"$i\" in *'\"subagent_type\"'*) ;; *) exit 0 ;; esac; [ -d \"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents\" ] || exit 0; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_turn_hooks.py\" capture",
             "timeout": 10
           }
         ]
@@ -36,7 +36,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "i=$(cat); [ -d \"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents\" ] || exit 0; p=python3; \"$p\" -c \"\" 2>/dev/null || p=python; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_turn_hooks.py\" capture",
+            "command": "i=$(cat); [ -d \"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents\" ] || exit 0; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_turn_hooks.py\" capture",
             "timeout": 10
           }
         ]
@@ -47,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "i=$(cat); case \"$i\" in *'\"agent_id\"'*) ;; *) exit 0 ;; esac; p=python3; \"$p\" -c \"\" 2>/dev/null || p=python; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_message_budget.py\" agent-posttool",
+            "command": "i=$(cat); case \"$i\" in *'\"agent_id\"'*) ;; *) exit 0 ;; esac; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_message_budget.py\" agent-posttool",
             "timeout": 10
           }
         ]
@@ -56,7 +56,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "i=$(cat); case \"$i\" in *'\"agent_id\"'*) ;; *) exit 0 ;; esac; [ -d \"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents\" ] || exit 0; p=python3; \"$p\" -c \"\" 2>/dev/null || p=python; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_progress.py\" post-tool",
+            "command": "i=$(cat); case \"$i\" in *'\"agent_id\"'*) ;; *) exit 0 ;; esac; [ -d \"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents\" ] || exit 0; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_progress.py\" post-tool",
             "timeout": 45
           }
         ]
@@ -66,7 +66,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "i=$(cat); case \"$i\" in *.soleon*) ;; *) exit 0 ;; esac; p=python3; \"$p\" -c \"\" 2>/dev/null || p=python; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_draft_sync.py\"",
+            "command": "i=$(cat); case \"$i\" in *.soleon*) ;; *) exit 0 ;; esac; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_draft_sync.py\"",
             "timeout": 180
           }
         ]
@@ -77,7 +77,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "p=python3; \"$p\" -c \"\" 2>/dev/null || p=python; \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_turn_hooks.py\" start",
+            "command": "p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_turn_hooks.py\" start",
             "timeout": 180
           }
         ]
@@ -88,7 +88,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "p=python3; \"$p\" -c \"\" 2>/dev/null || p=python; \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_turn_hooks.py\" stop",
+            "command": "p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_turn_hooks.py\" stop",
             "timeout": 120
           }
         ]
@@ -99,7 +99,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "i=$(cat); d=\"${CLAUDE_PLUGIN_DATA:-}\"; [ -n \"$d\" ] || exit 0; p=python3; \"$p\" -c \"\" 2>/dev/null || p=python; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_freshness.py\" session-start --data \"$d\" --loaded \"${CLAUDE_PLUGIN_ROOT}\"",
+            "command": "i=$(cat); d=\"${CLAUDE_PLUGIN_DATA:-}\"; [ -n \"$d\" ] || exit 0; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_freshness.py\" session-start --data \"$d\" --loaded \"${CLAUDE_PLUGIN_ROOT}\"",
             "timeout": 10
           }
         ]
@@ -110,7 +110,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "i=$(cat); d=\"${CLAUDE_PLUGIN_DATA:-}\"; [ -n \"$d\" ] || exit 0; s=$(printf '%s' \"$i\" | grep -o '\"session_id\"[[:space:]]*:[[:space:]]*\"[A-Za-z0-9_-]*\"' | head -n 1 | sed 's/.*\"\\([A-Za-z0-9_-]*\\)\"$/\\1/'); [ -n \"$s\" ] || exit 0; r=\"$d/fresh-$s.ready\"; if mv \"$r\" \"$r.taken\" 2>/dev/null; then cat \"$r.taken\"; rm -f \"$r.taken\"; fi; [ -n \"$(find \"$d/fresh-$s.stamp\" -mmin -10 2>/dev/null)\" ] && exit 0; mkdir -p \"$d\" && touch \"$d/fresh-$s.stamp\" || exit 0; p=python3; \"$p\" -c \"\" 2>/dev/null || p=python; \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_freshness.py\" check \"$s\" --data \"$d\" </dev/null >/dev/null 2>&1; exit 0",
+            "command": "i=$(cat); d=\"${CLAUDE_PLUGIN_DATA:-}\"; [ -n \"$d\" ] || exit 0; s=$(printf '%s' \"$i\" | grep -o '\"session_id\"[[:space:]]*:[[:space:]]*\"[A-Za-z0-9_-]*\"' | head -n 1 | sed 's/.*\"\\([A-Za-z0-9_-]*\\)\"$/\\1/'); [ -n \"$s\" ] || exit 0; r=\"$d/fresh-$s.ready\"; if mv \"$r\" \"$r.taken\" 2>/dev/null; then cat \"$r.taken\"; rm -f \"$r.taken\"; fi; [ -n \"$(find \"$d/fresh-$s.stamp\" -mmin -10 2>/dev/null)\" ] && exit 0; mkdir -p \"$d\" && touch \"$d/fresh-$s.stamp\" || exit 0; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_freshness.py\" check \"$s\" --data \"$d\" </dev/null >/dev/null 2>&1; exit 0",
             "timeout": 10
           }
         ]

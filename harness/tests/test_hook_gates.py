@@ -79,6 +79,55 @@ def test_the_budget_check_starts_python_only_inside_a_subagent_run(tmp_path):
     assert _started(tmp_path, cmd, {**main_thread, "agent_id": "a1", "agent_type": "demo-agent"}, tmp_path)
 
 
+def _interpreters(tmp_path: Path, python3_dir: str) -> tuple:
+    """`python3` in a folder named `python3_dir` and `python` in another, each
+    a script that records it was started and then runs the real interpreter."""
+    import sys
+    real = sys.executable.replace("\\", "/")
+    ran = tmp_path / "ran"
+    ran.mkdir(exist_ok=True)
+    folders = []
+    for folder, name in ((python3_dir, "python3"), ("bin", "python")):
+        d = tmp_path / folder
+        d.mkdir(exist_ok=True)
+        script = d / name
+        script.write_text('#!/bin/sh\necho x >> "{}/{}"\nexec "{}" "$@"\n'.format(
+            str(ran).replace("\\", "/"), name, real), encoding="utf-8")
+        script.chmod(0o755)
+        folders.append(str(d).replace("\\", "/"))
+    return folders, ran
+
+
+@pytest.mark.parametrize("python3_dir, uses", [("WindowsApps", "python"), ("usr-bin", "python3")])
+def test_a_hook_never_starts_pythons_windows_store_alias(tmp_path, python3_dir, uses):
+    """On Windows `python3` is usually the Store alias in WindowsApps, whose
+    every start is slow, and the old probe started it twice per hook: a step of
+    9 calls held its results 12-25 s (Pluto, 2026-12-06). There the hooks
+    start `python` straight away; anywhere else `python3`, as before."""
+    folders, ran = _interpreters(tmp_path, python3_dir)
+    cmd = _command("PreToolUse", "soleon_message_budget.py")
+    plugin = tmp_path / "plugin"
+    marker = tmp_path / "started"
+    (plugin / "bin").mkdir(parents=True)
+    (plugin / "bin" / "soleon_message_budget.py").write_text(
+        "import sys, pathlib; sys.stdin.read(); pathlib.Path({!r}).write_text('1')\n".format(str(marker)),
+        encoding="utf-8")
+    (plugin / "bin" / "soleon_newest.py").write_text((BIN / "soleon_newest.py").read_text(encoding="utf-8"),
+                                                     encoding="utf-8")
+    path = os.pathsep.join(folders + [os.path.dirname(BASH), "/usr/bin", "/bin"])
+    proc = subprocess.run([BASH, "-c", cmd], input=json.dumps({"tool_name": "Read", "agent_id": "a1"}),
+                          capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "PATH": path, "CLAUDE_PLUGIN_ROOT": str(plugin).replace("\\", "/"),
+                               "CLAUDE_PROJECT_DIR": str(tmp_path).replace("\\", "/")})
+    assert proc.returncode == 0, proc.stderr
+    assert marker.exists()
+    started = sorted(p.name for p in ran.iterdir())
+    assert started == [uses], started
+    if uses == "python3":
+        # the probe and the hook itself, as before
+        assert len((ran / "python3").read_text().split()) == 2
+
+
 def test_the_save_sync_starts_python_only_for_a_save_under_soleon(tmp_path):
     cmd = _command("PostToolUse", "soleon_draft_sync.py")
     assert not _started(tmp_path, cmd, {"tool_name": "Edit", "tool_input": {"file_path": "/repo/src/app.py"}}, tmp_path)

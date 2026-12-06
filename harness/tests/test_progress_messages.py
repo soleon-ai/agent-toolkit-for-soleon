@@ -134,6 +134,30 @@ def test_the_hook_makes_no_network_call_and_hands_the_check_to_a_worker(tmp_path
                                "result": "3 results", "status": "success"}}
 
 
+def test_no_worker_is_started_while_one_is_checking(tmp_path):
+    """A running worker's next check takes every step finished since (`work`
+    answers "busy" to another), so a new one is never started then: on Windows
+    a step of 9 calls started ~100 processes and held its results 12-25 s
+    (Pluto, 2026-12-06). Once the lock is stale, a worker starts again."""
+    agent_dir = _pulled(tmp_path)
+    transcript = _transcript(tmp_path, RUN)
+    (agent_dir / progress.LOCK_FILE).write_text("990.0")
+    spawned = []
+    assert progress.post_tool(_hook(agent_dir, transcript), spawn=spawned.append, now=lambda: 1000.0) is None
+    assert spawned == [] and not [q for q in agent_dir.iterdir() if q.name.startswith(progress.JOB_PREFIX)]
+    later = 990.0 + progress.LOCK_STALE_S + 1
+    progress.post_tool(_hook(agent_dir, transcript), spawn=spawned.append, now=lambda: later)
+    assert len(spawned) == 1
+
+
+def test_a_ready_message_is_still_shown_while_a_worker_is_checking(tmp_path):
+    agent_dir = _pulled(tmp_path)
+    progress._leave_ready(agent_dir, ("Progress message from Demo: half done", "half done"))
+    (agent_dir / progress.LOCK_FILE).write_text("990.0")
+    out = progress.post_tool(_hook(agent_dir, _transcript(tmp_path, RUN)), spawn=lambda p: None, now=lambda: 1000.0)
+    assert out and "half done" in out["systemMessage"]
+
+
 def test_the_worker_sends_a_check_with_what_happened_and_leaves_the_message_to_be_shown(tmp_path):
     agent_dir = _pulled(tmp_path)
     (agent_dir / "workspace" / "draft.csv").write_text("a,b\n1,2\n", encoding="utf-8")

@@ -555,10 +555,18 @@ def post_tool(hook: Dict[str, Any], spawn: Optional[Callable[[Path], None]] = No
         output = {"systemMessage": "\n".join(r["shown"] for r in ready),
                   "hookSpecificOutput": {"hookEventName": "PostToolUse",
                                          "additionalContext": "\n".join(str(r.get("note") or "") for r in ready)}}
+    stamp = (now or time.time)()
+    if _lock_is_live(agent_dir, stamp):
+        # A worker is checking already, and its next check takes every step
+        # finished since (`work` answers "busy" to any other). Starting one
+        # anyway cost a Python start per tool call for nothing: on Windows a
+        # step of 9 calls started ~100 processes and held its results 12-25 s
+        # (Pluto, 2026-12-06).
+        return output
     job = {"turn": turn_id, "conversation": conversation, "slug": slug, "serverUrl": server_url,
            "agentDir": str(agent_dir), "agentId": hook.get("agent_id"),
            "transcript": hook.get("transcript_path"), "current": current_call(hook)}
-    job_path = agent_dir / "{}{}.json".format(JOB_PREFIX, int(((now or time.time)()) * 1000))
+    job_path = agent_dir / "{}{}.json".format(JOB_PREFIX, int(stamp * 1000))
     try:
         job_path.write_text(json.dumps(job, default=str), encoding="utf-8")
         (spawn or _spawn_worker)(job_path)
