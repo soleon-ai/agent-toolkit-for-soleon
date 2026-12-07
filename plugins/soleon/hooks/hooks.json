@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "i=$(cat); case \"$i\" in *'\"agent_id\"'*|*waive-budget*|*SOLEON_KB_BUDGET_WAIVED*) ;; *) exit 0 ;; esac; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_message_budget.py\" agent-pretool",
+            "command": "i=$(cat); case \"$i\" in *'\"agent_id\"'*|*waive-budget*|*SOLEON_KB_BUDGET_WAIVED*) ;; *) exit 0 ;; esac; t=; r=${i#*'\"agent_type\"'}; if [ \"$r\" != \"$i\" ]; then r=${r#*'\"'}; t=${r%%'\"'*}; fi; case \"$t\" in ''|*[!A-Za-z0-9_-]*) t= ;; esac; if [ -n \"$t\" ] && [ -n \"${EPOCHSECONDS:-}\" ] && [ -f \"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents/$t/.local-budget-room\" ] && { s=; IFS= read -r s || [ -n \"$s\" ]; } < \"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents/$t/.local-budget-room\"; then case \"$s\" in *' '*) w=${s%% *}; r=${s#* }; case \"$w$r\" in ''|*[!0-9]*) ;; *) [ $((EPOCHSECONDS - w)) -lt 20 ] && [ \"$r\" -gt 300000 ] && exit 0 ;; esac ;; esac; fi; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_message_budget.py\" agent-pretool",
             "timeout": 10
           }
         ]
@@ -47,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "i=$(cat); case \"$i\" in *'\"agent_id\"'*) ;; *) exit 0 ;; esac; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_message_budget.py\" agent-posttool",
+            "command": "i=$(cat); case \"$i\" in *'\"agent_id\"'*) ;; *) exit 0 ;; esac; t=; r=${i#*'\"tool_use_id\"'}; if [ \"$r\" != \"$i\" ]; then r=${r#*'\"'}; t=${r%%'\"'*}; fi; case \"$t\" in ''|*[!A-Za-z0-9_-]*) t= ;; esac; if [ -n \"$t\" ]; then f=0; for l in \"${CLAUDE_PROJECT_DIR:-.}\"/.soleon/agents/*/.local-budget.json; do [ -f \"$l\" ] || continue; while IFS= read -r x || [ -n \"$x\" ]; do case \"$x\" in *\"$t\"*) f=1 ;; esac; done < \"$l\"; done; [ \"$f\" = 1 ] || exit 0; fi; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_message_budget.py\" agent-posttool",
             "timeout": 10
           }
         ]
@@ -56,7 +56,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "i=$(cat); case \"$i\" in *'\"agent_id\"'*) ;; *) exit 0 ;; esac; [ -d \"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents\" ] || exit 0; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_progress.py\" post-tool",
+            "command": "i=$(cat); case \"$i\" in *'\"agent_id\"'*) ;; *) exit 0 ;; esac; [ -d \"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents\" ] || exit 0; t=; r=${i#*'\"agent_type\"'}; if [ \"$r\" != \"$i\" ]; then r=${r#*'\"'}; t=${r%%'\"'*}; fi; case \"$t\" in ''|*[!A-Za-z0-9_-]*) t= ;; esac; if [ -n \"$t\" ] && [ -n \"${EPOCHSECONDS:-}\" ]; then a=\"${CLAUDE_PROJECT_DIR:-.}/.soleon/agents/$t\"; if [ ! -e \"$a/.local-progress-ready.jsonl\" ] && [ -f \"$a/.local-progress.lock\" ] && { s=; IFS= read -r s || [ -n \"$s\" ]; } < \"$a/.local-progress.lock\"; then s=${s%%.*}; case \"$s\" in ''|*[!0-9]*) ;; *) [ $((EPOCHSECONDS - s)) -lt 180 ] && exit 0 ;; esac; fi; fi; p=python3; case \"$(command -v python3)\" in */WindowsApps/*|'') p=python ;; *) \"$p\" -c \"\" 2>/dev/null || p=python ;; esac; printf '%s' \"$i\" | \"$p\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py\" \"${CLAUDE_PLUGIN_ROOT}/bin/soleon_progress.py\" post-tool",
             "timeout": 45
           }
         ]

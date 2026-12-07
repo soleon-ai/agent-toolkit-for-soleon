@@ -65,6 +65,29 @@ TURN_FILE_NAME = ".local-turn.json"
 #: soleon_agent_tools_mcp.EXTRACTION_FILE — present while the agent runs a
 #: knowledge-base extraction job (`soleon_kb_local_ingest.py prepare-extractor`).
 EXTRACTION_FILE = ".local-extraction.json"
+#: `<epoch seconds> <tokens left before the wind-down>`, written by every check
+#: that lets a call through, so the hook's shell can let the next calls through
+#: without starting Python (hooks.json: on Windows each Python start under a
+#: step's load cost ~0.2-4 s, Pluto 2026-12-06). It may only while one model
+#: call cannot reach the wind-down: the hint is at most ROOM_FRESH_S old and
+#: the room left is above ROOM_SKIP_ABOVE, more than one call's whole context
+#: rewritten (220k at 1.25 = 275k). Both numbers are pinned in hooks.json.
+ROOM_FILE = ".local-budget-room"
+ROOM_FRESH_S = 20
+ROOM_SKIP_ABOVE = 300_000
+
+
+def note_room(agent_dir: Path, room: int, now: Optional[float] = None) -> None:
+    """Leave the room-left hint for the shell (best effort: without it the
+    next call only starts Python, as before)."""
+    path = agent_dir / ROOM_FILE
+    tmp = "{}.{}.tmp".format(path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="ascii") as fh:
+            fh.write("{} {}".format(int(now if now is not None else time.time()), max(0, int(room))))
+        _retrying(lambda: os.replace(tmp, str(path)))
+    except OSError as exc:
+        sys.stderr.write("soleon: could not leave the budget hint: {}\n".format(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -777,6 +800,8 @@ def agent_pretool(hook: Dict[str, Any]) -> int:
         return 0
     used = spent(state)
     if used < wind_down_at(budget):
+        if not state.get("asked"):
+            note_room(agent_dir, wind_down_at(budget) - used)
         return 0
     who = "this subagent" if is_subagent else "the agent"
     tool_use_id = hook.get("tool_use_id")
