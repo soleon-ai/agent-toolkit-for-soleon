@@ -161,20 +161,69 @@ def test_a_shell_without_a_clock_runs_the_progress_hook_as_before(tmp_path):
     assert marker.exists()
 
 
-def test_the_budget_follow_up_starts_python_only_for_a_call_it_asked_about(tmp_path):
-    """agent_posttool acts only on a call the budget hook asked the person about
-    (its id is in the ledger); every other call ran it for nothing."""
+def test_the_budget_follow_up_starts_python_only_while_a_call_may_wait_on_approval(tmp_path):
+    """agent_posttool acts only on a call the budget check asked the person
+    about. The check leaves the room hint while the run is below its wind-down
+    and removes it whenever it asks or refuses, so with the hint there nothing
+    waits on an approval and the follow-up needs no Python."""
+    import time as _t
     cmd = _command("PostToolUse", "soleon_message_budget.py")
     project = tmp_path / "project"
     agent_dir = _pulled(project)
     call = {"tool_name": "mcp__soleon-workspace__read_file", "agent_id": "a1", "agent_type": "demo-agent",
             "tool_use_id": "toolu_01ABC"}
-    assert not _started(tmp_path, cmd, call, project)          # no ledger at all
-    (agent_dir / ".local-budget.json").write_text(json.dumps({"m": {"asked": ["toolu_OTHER"]}}), encoding="utf-8")
-    assert not _started(tmp_path, cmd, call, project)          # asked about another call
-    (agent_dir / ".local-budget.json").write_text(json.dumps({"m": {"asked": ["toolu_01ABC"]}}), encoding="utf-8")
-    assert _started(tmp_path, cmd, call, project)              # this call was asked about
-    assert _started(tmp_path, cmd, {k: v for k, v in call.items() if k != "tool_use_id"}, project)
+    assert _started(tmp_path, cmd, call, project)              # no hint: Python decides
+    (agent_dir / ".local-budget-room").write_text("{} 400000".format(int(_t.time())), encoding="ascii")
+    assert not _started(tmp_path, cmd, call, project)          # below the wind-down: nothing was asked
+    assert _started(tmp_path, cmd, {k: v for k, v in call.items() if k != "agent_type"}, project)
+    assert _started(tmp_path, cmd, {**call, "agent_type": "demo-agent--helper1"}, project)
+
+
+@pytest.mark.parametrize("event, script", [("PreToolUse", "soleon_message_budget.py"),
+                                           ("PostToolUse", "soleon_message_budget.py"),
+                                           ("PostToolUse", "soleon_progress.py")])
+def test_a_large_result_keeps_the_gates_fast(tmp_path, event, script):
+    """A read of images puts megabytes in the hook input; a gate that searched
+    all of it took 65 s on one 0.47 MB result under Git Bash, and Claude Code
+    killed it at 10 s on every image read (Pluto, 2026-12-06). The gates read
+    only the input's head, where agent_type sits."""
+    import time as _t
+    cmd = _command(event, script)
+    project = tmp_path / "project"
+    agent_dir = _pulled(project)
+    (agent_dir / ".local-progress.lock").write_text(str(_t.time()), encoding="ascii")
+    (agent_dir / ".local-budget-room").write_text("{} 400000".format(int(_t.time())), encoding="ascii")
+    call = {"session_id": "s", "transcript_path": "t.jsonl", "cwd": str(project), "agent_id": "a1",
+            "agent_type": "demo-agent", "hook_event_name": event, "tool_name": "mcp__soleon-workspace__read_file",
+            "tool_input": {"path": "a.jpg"},
+            "tool_response": [{"type": "image", "source": {"type": "base64", "data": "QUJD" * 500_000}}],
+            "tool_use_id": "toolu_01ABC"}
+    started = _t.monotonic()
+    assert not _started(tmp_path, cmd, call, project)
+    assert _t.monotonic() - started < 5
+
+
+@pytest.mark.skipif(shutil.which("dash") is None, reason="dash is the /bin/sh this checks")
+def test_a_shell_without_a_clock_runs_the_budget_follow_up_as_before(tmp_path):
+    import time as _t
+    cmd = _command("PostToolUse", "soleon_message_budget.py")
+    project = tmp_path / "project"
+    agent_dir = _pulled(project)
+    (agent_dir / ".local-budget-room").write_text("{} 400000".format(int(_t.time())), encoding="ascii")
+    plugin = tmp_path / "plugin"
+    marker = tmp_path / "started"
+    (plugin / "bin").mkdir(parents=True)
+    (plugin / "bin" / "soleon_message_budget.py").write_text(
+        "import sys, pathlib; sys.stdin.read(); pathlib.Path({!r}).write_text('1')\n".format(str(marker)),
+        encoding="utf-8")
+    (plugin / "bin" / "soleon_newest.py").write_text((BIN / "soleon_newest.py").read_text(encoding="utf-8"),
+                                                     encoding="utf-8")
+    proc = subprocess.run([shutil.which("dash"), "-c", cmd],
+                          input=json.dumps({"tool_name": "x", "agent_id": "a1", "agent_type": "demo-agent"}),
+                          capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "CLAUDE_PLUGIN_ROOT": str(plugin), "CLAUDE_PROJECT_DIR": str(project)})
+    assert proc.returncode == 0, proc.stderr
+    assert marker.exists()
 
 
 def _interpreters(tmp_path: Path, python3_dir: str) -> tuple:

@@ -157,9 +157,15 @@ def test_a_call_let_through_leaves_the_room_left_for_the_hooks_shell(tmp_path, c
 
 
 def test_no_room_is_left_once_the_wind_down_point_is_reached(tmp_path, capsys):
+    """Asking or refusing removes an earlier hint, so the hooks' shell checks
+    every later call, and its follow-up, with Python again."""
     agent_dir = _pulled(tmp_path, budget=100000)
+    (agent_dir / mb.ROOM_FILE).write_text("{} 400000".format(int(__import__("time").time())), encoding="ascii")
     _agent_spend(tmp_path, 85000)
-    _run_agent_hook(_hook(tmp_path), capsys)
+    _run_agent_hook(_hook(tmp_path, tool_use_id="toolu_01X"), capsys)
+    assert not (agent_dir / mb.ROOM_FILE).exists()
+    (agent_dir / mb.ROOM_FILE).write_text("1 400000", encoding="ascii")
+    _run_agent_hook(_hook(tmp_path, mode="dontAsk"), capsys)
     assert not (agent_dir / mb.ROOM_FILE).exists()
 
 

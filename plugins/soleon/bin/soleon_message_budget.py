@@ -90,6 +90,17 @@ def note_room(agent_dir: Path, room: int, now: Optional[float] = None) -> None:
         sys.stderr.write("soleon: could not leave the budget hint: {}\n".format(exc))
 
 
+def clear_room(agent_dir: Path) -> None:
+    """Remove the hint: a call is being asked about or refused, so no shell
+    check may let a call through, before or after it, without Python."""
+    try:
+        (agent_dir / ROOM_FILE).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        sys.stderr.write("soleon: could not remove the budget hint: {}\n".format(exc))
+
+
 # ---------------------------------------------------------------------------
 # the budget
 # ---------------------------------------------------------------------------
@@ -804,6 +815,9 @@ def agent_pretool(hook: Dict[str, Any]) -> int:
             note_room(agent_dir, wind_down_at(budget) - used)
         return 0
     who = "this subagent" if is_subagent else "the agent"
+    # Past the wind-down point: the hint goes, so the hooks' shell checks every
+    # call again, before and after it (hooks.json).
+    clear_room(agent_dir)
     tool_use_id = hook.get("tool_use_id")
     if isinstance(tool_use_id, str) and tool_use_id and hook.get("permission_mode") != "dontAsk":
         # The person decides: approving waives the budget for the rest of the
