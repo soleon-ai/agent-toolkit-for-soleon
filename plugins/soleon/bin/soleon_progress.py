@@ -732,12 +732,21 @@ def finish(agent_dir: Path, turn_id: str, conversation: str, slug: str, server_u
                 client = client or (client_factory or SoleonMcpClient)(server_url)
                 envelope = client.call_tool("check_agent_progress", {
                     "slug": slug, "app_env": "dev", "conversation": conversation, "turn": turn_id, "final": True})
-                while isinstance(envelope, dict) and envelope.get("state") == "pending" and envelope.get("call_id"):
+                # Bounded like every other wait here: the stop hook that runs this is killed at 120 s, and
+                # then the turn is never recorded and the app waits the whole 120 s for the answer the agent
+                # already gave (flyer-builder, 2026-12-07: the final check stayed pending and two Carhartt
+                # runs each sat 120 s after their reply).
+                deadline = clock() + FINISH_WAIT_S
+                while (isinstance(envelope, dict) and envelope.get("state") == "pending" and envelope.get("call_id")
+                       and clock() < deadline):
                     nap(1.0)
                     envelope = client.call_tool("get_agent_tool_result",
                                                 {"slug": slug, "app_env": "dev", "call_id": envelope["call_id"]})
                 checked()
                 status, result = _result_of(envelope)
+                if status == "pending":
+                    _stderr("soleon: the platform's final check did not answer within {:.0f} s; the turn's "
+                            "platform-made files were not fetched".format(FINISH_WAIT_S))
                 if status == "done":
                     paths += deliver(agent_dir, state,
                                      [f for f in result.get("files") or [] if isinstance(f, dict)], opener)

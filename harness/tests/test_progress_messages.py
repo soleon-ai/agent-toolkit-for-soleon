@@ -390,6 +390,23 @@ def test_the_end_of_the_turn_delivers_every_file_and_shows_a_message_still_in_fl
     assert not (agent_dir / progress.HANDED_FILE).exists() and not (agent_dir / progress.READY_FILE).exists()
 
 
+def test_the_end_of_the_turn_stops_waiting_for_a_final_check_that_never_answers(tmp_path):
+    # The stop hook is killed at 120 s: a final check left pending must not hold it there.
+    agent_dir = _pulled(tmp_path)
+    t = [1000.0]
+    client = FakeClient({
+        "check_agent_progress": [{"state": "pending", "call_id": CALL}],
+        "get_agent_tool_result": [{"state": "pending", "call_id": CALL}] * 500,
+    })
+    checked = []
+
+    def nap(s):
+        t[0] += s
+    progress.finish(agent_dir, TURN, "c" * 24, SLUG, SERVER_URL, platform_tools_used=True,
+                    client_factory=client, now=lambda: t[0], sleep=nap, on_checked=lambda: checked.append(1))
+    assert t[0] - 1000.0 <= progress.FINISH_WAIT_S + 1 and checked == [1]
+
+
 def test_the_end_of_the_turn_delivers_local_files_with_the_setting_off_and_asks_nothing_without_platform_tools(tmp_path):
     agent_dir = _pulled(tmp_path, frequency=None)
     (agent_dir / "workspace" / "notes.txt").write_text("n", encoding="utf-8")
