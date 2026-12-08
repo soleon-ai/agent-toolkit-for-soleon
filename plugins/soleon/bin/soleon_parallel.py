@@ -177,9 +177,15 @@ _BATCH_DEFAULT_NEXT = ("Read error/detail; fix the call (or ask the person, for 
                        "approval_required) and retry.")
 
 #: The calls Soleon's queue gives their own lanes (agent-infra lambda/data_invoke/local_call_verbs.py
-#: `_SLOW_LOCAL_TOOLS`, `_slow_local_call`): a sandbox code run, a browser call, an approval. Every other call of
-#: a local conversation rides the developer's ONE fast lane, a FIFO group that runs one request at a time.
-SLOW_TOOLS = frozenset({"write_and_run_code", "run_code_file", "approve_pending_action"})
+#: `_SLOW_LOCAL_TOOLS`, `_slow_local_call`): a sandbox code run, a web call, a browser call, an approval. Every
+#: other call of a local conversation rides the developer's ONE fast lane, a FIFO group that runs one request at
+#: a time.
+#: A web call waits on another site, and each goes as its OWN request (`_WEB_LOCAL_TOOLS` there gives each the
+#: next slow lane): on Soleon the agent's loop finishes each call of a step on its own, and one request answers
+#: only with its slowest call (Carhartt, 2026-12-08: a search that took 2 s came back after 29 s, behind an
+#: archived page's download on the fast lane, and the look note written beside it waited as long).
+WEB_TOOLS = frozenset({"web_search", "web_fetch"})
+SLOW_TOOLS = frozenset({"write_and_run_code", "run_code_file", "approve_pending_action"}) | WEB_TOOLS
 
 
 #: When set, every platform call's arrival, request and answer is appended to this file (one JSON line each,
@@ -292,6 +298,9 @@ class PlatformBatcher:
         # person's yes or a job's own op: it goes alone, as before.
         if not self._supported or call.get("approved") or any(k.startswith("extraction") for k in call):
             return self._send_one(call)
+        if call.get("name") in WEB_TOOLS:
+            _trace("send", [call])
+            return self._send_one(call)  # its own request, its own slow lane (WEB_TOOLS)
         slot = {"call": call, "done": threading.Event(), "answer": None, "error": None}
         if slow_call(call.get("name")):
             with self._lock:

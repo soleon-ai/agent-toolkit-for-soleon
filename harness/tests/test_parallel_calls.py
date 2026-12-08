@@ -341,12 +341,12 @@ def test_a_steps_calls_go_as_one_batch_and_each_gets_its_own_answer():
         return _done([{"tool": c["name"], "result": "r-" + c["name"]} if c["name"] != "bad"
                       else {"error": "tool_error", "tool": "bad", "detail": "boom"} for c in calls])
     b = par.PlatformBatcher(lambda c: sent["one"].append(c["name"]), batch, window_s=0.05)
-    answers = _run_together(b, [_call("web_search"), _call("bad"), _call("web_fetch")])
+    answers = _run_together(b, [_call("read_skill"), _call("bad"), _call("read_file")])
     assert sent["one"] == [] and len(sent["batch"]) == 1
-    assert sorted(sent["batch"][0]) == ["bad", "web_fetch", "web_search"]
+    assert sorted(sent["batch"][0]) == ["bad", "read_file", "read_skill"]
     by_tool = {a.get("result", {}).get("tool") or a.get("tool"): a for a in answers}
-    assert by_tool["web_search"] == {"status": 200, "state": "done", "call_id": "lc_b", "op": "tool_call",
-                                     "session_id": "s", "result": {"tool": "web_search", "result": "r-web_search"}}
+    assert by_tool["read_skill"] == {"status": 200, "state": "done", "call_id": "lc_b", "op": "tool_call",
+                                     "session_id": "s", "result": {"tool": "read_skill", "result": "r-read_skill"}}
     assert by_tool["bad"]["state"] == "error" and by_tool["bad"]["error"] == "tool_error"
     assert by_tool["bad"]["detail"] == "boom" and by_tool["bad"]["op"] == "tool_call"
 
@@ -508,10 +508,26 @@ def test_a_slow_call_never_shares_a_request_with_quick_calls():
     assert sorted(sent) == [["browser_navigate", "run_code_file"], ["read_file", "write_file"]]
 
 
+def test_each_web_call_goes_as_its_own_request():
+    """A web call waits on another site: beside a note, a build or another web call in one request, each would
+    answer only with the slowest (a 2 s search came back after 29 s, behind an archived page's download)."""
+    sent = []
+
+    def batch(calls):
+        sent.append(sorted(c["name"] for c in calls))
+        return _done([{"tool": c["name"]} for c in calls])
+    b = par.PlatformBatcher(lambda c: sent.append([c["name"]]) or {"state": "done"}, batch, window_s=0.05)
+    _run_together(b, [_call("write_file"), _call("web_search"), _call("web_fetch"), _call("read_file"),
+                      _call("run_code_file"), _call("web_fetch")])
+    assert sorted(sent) == [["read_file", "write_file"], ["run_code_file"], ["web_fetch"], ["web_fetch"],
+                            ["web_search"]]
+
+
 @pytest.mark.parametrize("name,slow", [("run_code_file", True), ("write_and_run_code", True),
                                        ("approve_pending_action", True), ("browser_screenshot", True),
                                        ("mcp_code_execution_run", True), ("write_file", False),
-                                       ("web_fetch", False), ("read_skill", False), (None, False)])
+                                       ("web_fetch", True), ("web_search", True), ("read_skill", False),
+                                       (None, False)])
 def test_slow_call_mirrors_soleons_lanes(name, slow):
     assert par.slow_call(name) is slow
 
