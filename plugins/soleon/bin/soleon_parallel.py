@@ -180,11 +180,6 @@ _BATCH_DEFAULT_NEXT = ("Read error/detail; fix the call (or ask the person, for 
 #: `_SLOW_LOCAL_TOOLS`, `_slow_local_call`): a sandbox code run, a browser call, an approval. Every other call of
 #: a local conversation rides the developer's ONE fast lane, a FIFO group that runs one request at a time.
 SLOW_TOOLS = frozenset({"write_and_run_code", "run_code_file", "approve_pending_action"})
-#: The fast-lane calls that wait on the web (seconds, where a note takes one): a step's writes never share a
-#: request with them (`PlatformBatcher._notes_first`).
-WEB_TOOLS = frozenset({"web_search", "web_fetch"})
-#: How long after the writes' request the rest of the step is sent, so the lane takes the writes first.
-NOTES_FIRST_GAP_S = 0.3
 
 
 #: When set, every platform call's arrival, request and answer is appended to this file (one JSON line each,
@@ -359,20 +354,6 @@ class PlatformBatcher:
             out.append(cur)
         return out
 
-    @staticmethod
-    def _notes_first(slots: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
-        """A step's file writes apart from its web calls, writes first. On Soleon the agent's loop finishes
-        each call of a step on its own, so a note written beside a search is on the person's screen in a
-        second; one `call_agent_tools` request answers only when its slowest call has, so the note waited for
-        the search (Carhartt, 2026-12-08: a look note written at :19 came back at :34 with the search, where
-        the same note took 12 s on Soleon). The writes go as their own request, just ahead of the rest, on the
-        same fast lane. Nothing is split when the step has no web call or no write."""
-        notes = [s for s in slots if s["call"].get("name") in FILE_WRITE_TOOLS]
-        rest = [s for s in slots if s["call"].get("name") not in FILE_WRITE_TOOLS]
-        if notes and any(s["call"].get("name") in WEB_TOOLS for s in rest):
-            return [notes, rest]
-        return [slots]
-
     def _flush(self, group: List[Dict[str, Any]]) -> None:
         threads = []
         started: set = set()
@@ -381,14 +362,11 @@ class PlatformBatcher:
             for s in group:
                 by_key.setdefault(self._key(s["call"]), []).append(s)
             for slots in by_key.values():
-                for part in self._notes_first(slots):
-                    if threads and part is not slots:
-                        time.sleep(NOTES_FIRST_GAP_S)  # the notes' request reaches the lane first
-                    for chunk in self._chunks(part):
-                        t = threading.Thread(target=self._send, args=(chunk,), daemon=True, name="batch")
-                        t.start()
-                        threads.append(t)
-                        started.update(id(s) for s in chunk)
+                for chunk in self._chunks(slots):
+                    t = threading.Thread(target=self._send, args=(chunk,), daemon=True, name="batch")
+                    t.start()
+                    threads.append(t)
+                    started.update(id(s) for s in chunk)
         except Exception as exc:  # noqa: BLE001 — every waiting call must get an answer
             for s in group:
                 if id(s) not in started:

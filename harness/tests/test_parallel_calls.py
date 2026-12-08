@@ -508,31 +508,6 @@ def test_a_slow_call_never_shares_a_request_with_quick_calls():
     assert sorted(sent) == [["browser_navigate", "run_code_file"], ["read_file", "write_file"]]
 
 
-def test_a_steps_notes_never_wait_for_its_web_calls():
-    """On Soleon each call of a step finishes on its own; one request answers with its slowest call. So a
-    step's writes go as their own request, sent before the request holding its web calls."""
-    sent = []
-
-    def batch(calls):
-        sent.append([c["name"] for c in calls])
-        return _done([{"tool": c["name"]} for c in calls])
-    b = par.PlatformBatcher(lambda c: sent.append([c["name"]]) or {"state": "done"}, batch, window_s=0.05)
-    _run_together(b, [_call("write_file"), _call("web_search"), _call("write_file"), _call("read_file")])
-    assert sent[0] == ["write_file", "write_file"]
-    assert sorted(sent[1]) == ["read_file", "web_search"]
-
-
-def test_a_step_without_a_web_call_stays_one_request():
-    sent = []
-
-    def batch(calls):
-        sent.append(sorted(c["name"] for c in calls))
-        return _done([{"tool": c["name"]} for c in calls])
-    b = par.PlatformBatcher(lambda c: sent.append([c["name"]]) or {"state": "done"}, batch, window_s=0.05)
-    _run_together(b, [_call("write_file"), _call("read_file"), _call("read_skill")])
-    assert sent == [["read_file", "read_skill", "write_file"]]
-
-
 @pytest.mark.parametrize("name,slow", [("run_code_file", True), ("write_and_run_code", True),
                                        ("approve_pending_action", True), ("browser_screenshot", True),
                                        ("mcp_code_execution_run", True), ("write_file", False),
