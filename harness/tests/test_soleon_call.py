@@ -59,7 +59,7 @@ def test_list_prints_the_names_the_server_offers(capsys):
     code, out, err, _ = _run(["--list"], capsys)
     assert code == 0
     assert out.split() == ["list_agents", "search_knowledge_base"]
-    assert "2 tool(s) from https://mcp-dev.oppizi.com/mcp" in err
+    assert "2 tool(s) from https://mcp-dev.soleon.ai/mcp" in err
 
 
 def test_list_grep_narrows_the_names(capsys):

@@ -34,7 +34,7 @@ plugin root (two levels above `skills/create-agent/`). `$WORK` =
 `.soleon/new-agents/<slug>/` (project-relative; create it once the slug is
 settled — before that, use `.soleon/new-agents/_draft/`). `$SOLEON_MCP_URL` =
 the URL the plugin's `.mcp.json` server points at: the plugin user config
-`server_url` when set, else `https://mcp-dev.oppizi.com/mcp` — the SAME server
+`server_url` when set, else `https://mcp-dev.soleon.ai/mcp` — the SAME server
 the tools below are connected to, and what Step 5 derives the Soleon link from.
 Every MCP tool below
 is on the `soleon` server, and every call uses `app_env: "dev"`:
