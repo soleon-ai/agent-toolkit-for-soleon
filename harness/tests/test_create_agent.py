@@ -574,9 +574,9 @@ def test_the_plan_carries_a_link_to_the_new_agent_on_the_agents_page():
     """Everything the person still has to do — connect an account, watch a run,
     change anything — happens on the Agents page, so finishing without the URL
     made them go and find it."""
-    links = ca.plan(_brief(), "https://mcp-dev.oppizi.com/mcp")["links"]
-    assert links["agent"] == "https://soleon-dev.oppizi.com/agents/investor-inbox/edit?env=dev"
-    assert links["agents"] == "https://soleon-dev.oppizi.com/agents?env=dev"
+    links = ca.plan(_brief(), "https://mcp-dev.soleon.ai/mcp")["links"]
+    assert links["agent"] == "https://app-dev.soleon.ai/agents/investor-inbox/edit?env=dev"
+    assert links["agents"] == "https://app-dev.soleon.ai/agents?env=dev"
 
 
 def test_the_link_follows_the_server_the_toolkit_is_talking_to():
@@ -590,7 +590,11 @@ def test_the_link_follows_the_server_the_toolkit_is_talking_to():
     # The base domain is a parameter of the platform's own rule (client installs
     # carry their own), so it is derived too rather than pinned to oppizi.com.
     other = ca.soleon_links("https://mcp-dev.acme.example/mcp", "x")
-    assert other["agent"].startswith("https://soleon-dev.acme.example/agents/x/edit")
+    assert other["agent"].startswith("https://app-dev.acme.example/agents/x/edit")
+    # soleon.ai (dev and Pluto moved 2026-12): the site is `app[-{env}]`, prod `app`.
+    assert ca.soleon_links("https://mcp-pluto.soleon.ai/mcp", "x")["agents"].startswith(
+        "https://app-pluto.soleon.ai/agents")
+    assert ca.soleon_links("https://mcp.soleon.ai/mcp", "x")["agents"].startswith("https://app.soleon.ai/agents")
 
 
 @pytest.mark.parametrize("url", [

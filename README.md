@@ -36,7 +36,7 @@ Sign-in is OAuth: the first request opens the flow in your browser (or run
 `claude mcp login`). There is no token to paste.
 
 The plugin takes an optional **Soleon MCP server URL**, defaulting to the dev
-system (`https://mcp-dev.oppizi.com/mcp`). Use the stage-less custom-domain form;
+system (`https://mcp-dev.soleon.ai/mcp`). Use the stage-less custom-domain form;
 a URL carrying an API-Gateway stage path breaks OAuth discovery.
 
 ### Prerequisites

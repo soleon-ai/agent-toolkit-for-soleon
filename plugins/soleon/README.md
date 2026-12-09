@@ -302,7 +302,7 @@ may consent to the whole surface; what it can actually reach is still decided by
 your Soleon permissions on every request.
 
 The install prompt offers a **Soleon MCP server URL**, defaulting to the dev system
-(`https://mcp-dev.oppizi.com/mcp`). Point it at another environment to work there;
+(`https://mcp-dev.soleon.ai/mcp`). Point it at another environment to work there;
 switch any time via `/plugin` → reconfigure → change the URL → `/reload-plugins`,
 then sign in again (sessions are per-environment).
 
