@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from _local_emulation_fixtures import PLUGIN
+from _local_emulation_fixtures import BIN, PLUGIN
 
 HOOKS = json.loads((PLUGIN / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
 BASH = shutil.which("bash")
@@ -38,6 +38,9 @@ def _started(tmp_path: Path, command: str, payload: dict, project: Path) -> bool
     stub = "import sys, pathlib; sys.stdin.read(); pathlib.Path({!r}).write_text('1')\n".format(str(marker))
     for name in ("soleon_message_budget.py", "soleon_pull_refresh.py", "soleon_draft_sync.py"):
         (plugin / "bin" / name).write_text(stub, encoding="utf-8")
+    # Every hook starts its script through the launcher (bin/soleon_newest.py).
+    (plugin / "bin" / "soleon_newest.py").write_text((BIN / "soleon_newest.py").read_text(encoding="utf-8"),
+                                                     encoding="utf-8")
     if marker.exists():
         marker.unlink()
     proc = subprocess.run([BASH, "-c", command], input=json.dumps(payload), capture_output=True, text=True, timeout=60,
@@ -50,8 +53,11 @@ def _started(tmp_path: Path, command: str, payload: dict, project: Path) -> bool
 pytestmark = pytest.mark.skipif(BASH is None, reason="bash runs the plugin's hook commands")
 
 
-def test_nothing_runs_before_a_prompt():
-    assert "UserPromptSubmit" not in HOOKS
+def test_nothing_but_the_freshness_gate_runs_before_a_prompt():
+    """The one prompt hook is the freshness gate, which runs shell only on all but
+    one prompt in ten minutes (tests in test_freshness.py prove it)."""
+    assert [h["command"] for e in HOOKS["UserPromptSubmit"] for h in e["hooks"]
+            if "soleon_freshness.py" not in h["command"]] == []
 
 
 def test_the_refresh_runs_only_when_a_subagent_starts_in_a_project_with_a_pulled_agent(tmp_path):

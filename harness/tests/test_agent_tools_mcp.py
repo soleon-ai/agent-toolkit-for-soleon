@@ -450,7 +450,7 @@ def test_stdio_end_to_end(soleon, tmp_path):
     proc = subprocess.Popen(
         [sys.executable, str(BIN / "soleon_agent_tools_mcp.py"), "--slug", SLUG, "--tools", str(tools_json),
          "--server-url", url, "--credentials", str(creds), "--poll-interval", "0.01"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},  # never the real ~/.claude/agents
     )
     try:
         msgs = [
@@ -466,8 +466,10 @@ def test_stdio_end_to_end(soleon, tmp_path):
     lines = [json.loads(l) for l in out.decode().splitlines() if l.strip()]
     assert [l["id"] for l in lines] == [1, 2, 3], err.decode()
     assert lines[0]["result"]["serverInfo"]["name"] == "soleon-agent-tools"
+    # AHP-1834: the agent's own server also offers the three background tools.
     assert {t["name"] for t in lines[1]["result"]["tools"]} == {"web_search", "custom_echo-server_read", "custom_echo-server_write",
-                                                               "read_result_page"}
+                                                               "read_result_page", "wait_for_background",
+                                                               "stop_background", "run_in_background"}
     assert json.loads(lines[2]["result"]["content"][0]["text"]) == [{"title": "Paris"}]
     assert GOOD not in err.decode()
 
@@ -586,6 +588,34 @@ def test_the_worker_is_isolated_and_holds_only_the_integrations_tools(tmp_path):
     args = server["args"]
     assert args[args.index("--only") + 1] == "mcp_gmail_read::search_emails,mcp_gmail_read::read_email"
     assert "--pre-approved" not in args
+
+
+def test_a_long_worker_prompt_reaches_the_cli_in_a_file(tmp_path):
+    """Windows refuses a command line over 32,767 characters ("[WinError 206]
+    The filename or extension is too long"). The code helper's prompt is about
+    90,000, so every local code run of an agent failed there (oppizi-data,
+    2026-11-19). A long prompt goes in a file the CLI reads; a short one stays
+    on the command line."""
+    seen = {}
+
+    def fake_run(cmd, **opts):
+        flags = dict(zip(cmd, cmd[1:]))
+        seen["cmd"], seen["path"] = cmd, flags["--system-prompt-file"]
+        seen["text"] = Path(seen["path"]).read_text(encoding="utf-8")
+        return _Proc(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "done"}))
+    (tmp_path / "config.json").write_text(json.dumps({"loop": {"tokenBudgetEnabled": False}}))
+    runner = shim.LocalWorkerRunner(slug=SLUG, tools_path=str(tmp_path / "tools.json"),
+                                    server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet",
+                                    binary="/opt/claude", runner=fake_run)
+    prompt = "You run code. " + "A rule of the sandbox. " * 4000          # ~92,000 characters
+    long_wrapper = dict(WRAPPER, localWorker=dict(WRAPPER["localWorker"], prompt=prompt))
+    out = _server(tmp_path, runner, tools=[long_wrapper] + MEMBERS).call("mcp_gmail_read", {"prompt": "build the file"})
+    assert out["content"][0]["text"] == "done"
+    assert "--system-prompt" not in seen["cmd"] and seen["text"] == prompt + shim.HELPER_PAGING_NOTE
+    assert sum(len(part) + 1 for part in seen["cmd"]) < 32_767
+    assert not os.path.exists(seen["path"])                              # deleted once the run ends
+    short = ["/opt/claude", "-p", "x", "--system-prompt", "You read Gmail."]
+    assert shim.system_prompt_as_file(short) == (short, None)
 
 
 def test_a_worker_can_never_start_another_worker(tmp_path):
@@ -1284,8 +1314,43 @@ def test_the_worker_runs_read_only_with_the_platform_workers_prompt(tmp_path):
     assert "--worker" in tool_args
 
 
-def test_workers_follow_the_agents_workers_dial(tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps({"loop": {"effort": {"workers": "auto"}}}))
-    assert shim.workers_enabled(str(tmp_path)) is True
-    (tmp_path / "config.json").write_text(json.dumps({"loop": {"effort": {"workers": "off"}}}))
-    assert shim.workers_enabled(str(tmp_path)) is False
+@pytest.mark.parametrize("effort, workers, offered", [
+    # auto follows the band's default stop: Swift allows 0 workers, so the platform hides spawn_worker
+    ({"default": "swift", "ceiling": "swift"}, "auto", False),
+    ({"default": "swift", "ceiling": "exhaustive"}, "auto", False),  # a turn starts at the default
+    ({"default": "balanced", "ceiling": "balanced"}, "auto", True),
+    (None, None, True),  # no band: the platform default is Balanced
+    # a pinned stop decides, whatever the band
+    ({"default": "swift", "ceiling": "swift"}, "low", True),
+    ({"default": "swift", "ceiling": "swift"}, "on", False),  # "on" means the band's ceiling: Swift
+    ({"default": "swift", "ceiling": "thorough"}, "on", True),
+    ({"default": "thorough", "ceiling": "thorough"}, "off", False),
+    ({"default": "swift", "ceiling": "swift"}, {"default": "thorough", "ceiling": "exhaustive"}, True),
+])
+def test_spawn_worker_is_offered_when_the_platform_would(tmp_path, effort, workers, offered):
+    loop = {}
+    if effort is not None:
+        loop["effort"] = effort
+    if workers is not None:
+        loop["dimensions"] = {"workers": workers}
+    (tmp_path / "config.json").write_text(json.dumps({"loop": loop}))
+    assert shim.workers_enabled(str(tmp_path)) is offered
+
+
+def test_an_extraction_job_file_rides_every_platform_call(soleon, tmp_path):
+    """2026-11-17 — while the kb-extractor runs a LOCAL extraction job, each
+    of its calls carries the job (`soleon_kb_local_ingest.py prepare-extractor`)."""
+    url, state = soleon
+    creds = tmp_path / "creds.json"
+    write_credentials(creds, url, GOOD)
+    client = client_mod.SoleonMcpClient(url, credentials_path=str(creds), token_override="",
+                                        sleep=lambda s: None)
+    path = tmp_path / shim.EXTRACTION_FILE
+    server = shim.AgentToolsServer(SLUG, TOOLS, client, poll_interval_s=0.01, extraction_path=str(path))
+    server.call("custom_echo-server_read", {"prompt": "before"})
+    assert "extraction_job_id" not in state["calls"][-1][1]
+    path.write_text(json.dumps({"callId": "lc_" + "1" * 24, "jobId": "ext_" + "2" * 32 + "_"}))
+    server.call("custom_echo-server_read", {"prompt": "during"})
+    args = state["calls"][-1][1]
+    assert args["extraction_job_id"] == "ext_" + "2" * 32 + "_"
+    assert args["extraction_call_id"] == "lc_" + "1" * 24

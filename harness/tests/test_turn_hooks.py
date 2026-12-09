@@ -85,6 +85,13 @@ def _pulled(tmp_path: Path) -> Path:
     return agent_dir
 
 
+def _records(client) -> list:
+    """The turn records a client sent. The end of a turn that used platform
+    tools also asks for the files those tools made (`check_agent_progress`
+    with `final`, soleon_progress.py); that call is not the record."""
+    return [c for c in client.calls if c[0] == "record_agent_turn"]
+
+
 def _hook(agent_dir: Path, **extra) -> dict:
     base = {"session_id": "s1", "cwd": str(agent_dir.parents[2]), "hook_event_name": "SubagentStart",
             "agent_id": "ae6c9a15e98175395", "agent_type": SLUG}
@@ -134,6 +141,19 @@ def test_start_writes_the_turn_file_only_for_a_pulled_agent(tmp_path):
     assert hooks.main(["bogus"], stream=io.StringIO("{}")) == 2
 
 
+def test_start_gives_a_pulled_agent_the_platforms_sent_at_line(tmp_path, capsys):
+    """On Soleon every user message opens with "Sent at: <time>"; the code tool's request_id and skills rely on it.
+    A local run without it made times and digits up, and its builds were refused as reused ids (flyer-builder,
+    2026-11-27). The SubagentStart hook gives the subagent the same line; any other subagent gets nothing."""
+    agent_dir = _pulled(tmp_path)
+    assert hooks.main(["start"], stream=io.StringIO(json.dumps(_hook(agent_dir)))) == 0
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])["hookSpecificOutput"]
+    assert out["hookEventName"] == "SubagentStart"
+    assert re.fullmatch(r"Sent at: \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(\w+day\) \(.+, UTC[+-]\d{2}:\d{2}\)", out["additionalContext"])
+    assert hooks.main(["start"], stream=io.StringIO(json.dumps(_hook(agent_dir, agent_type="code-reviewer")))) == 0
+    assert capsys.readouterr().out == ""
+
+
 def test_stop_records_the_turn_under_the_hooks_turn_id_and_conversation(tmp_path, capsys):
     agent_dir = _pulled(tmp_path)
     (agent_dir / ".local-turn.json").write_text(json.dumps(
@@ -146,7 +166,7 @@ def test_stop_records_the_turn_under_the_hooks_turn_id_and_conversation(tmp_path
     assert hooks.main(["stop"], stream=io.StringIO(json.dumps(hook)), client_factory=FakeClient) == 0
     (client,) = FakeClient.instances
     assert client.server_url == SERVER_URL  # pull.json's serverUrl
-    (name, args), = client.calls
+    (name, args), = _records(client)
     assert name == "record_agent_turn"
     assert args["slug"] == SLUG and args["app_env"] == "dev"
     assert args["turn"] == "hookturn0001" and args["conversation"] == "c" * 24  # the ids the tool calls used
@@ -164,14 +184,14 @@ def test_stop_mints_a_turn_when_no_tool_call_left_one(tmp_path):
     FakeClient.instances.clear()
     hook = _hook(agent_dir, hook_event_name="SubagentStop", agent_transcript_path=str(transcript))
     assert hooks.main(["stop"], stream=io.StringIO(json.dumps(hook)), client_factory=FakeClient) == 0
-    (name, args), = FakeClient.instances[0].calls
+    (name, args), = _records(FakeClient.instances[0])
     assert re.fullmatch(r"[0-9a-f]{12}", args["turn"]) and re.fullmatch(r"[0-9a-f]{24}", args["conversation"])
     # a stale file from an EARLIER run is not this turn's
     (agent_dir / ".local-turn.json").write_text(json.dumps(
         {"turn": "oldturn00001", "agentId": "other", "startedAt": time.time() - 3600, "source": "hook"}))
     FakeClient.instances.clear()
     assert hooks.main(["stop"], stream=io.StringIO(json.dumps(hook)), client_factory=FakeClient) == 0
-    assert FakeClient.instances[0].calls[0][1]["turn"] != "oldturn00001"
+    assert _records(FakeClient.instances[0])[0][1]["turn"] != "oldturn00001"
 
 
 def test_stop_failure_tells_the_user_and_never_blocks(tmp_path, capsys):
@@ -197,3 +217,58 @@ def test_stop_failure_tells_the_user_and_never_blocks(tmp_path, capsys):
     hook["agent_type"] = "code-reviewer"
     assert hooks.main(["stop"], stream=io.StringIO(json.dumps(hook)), client_factory=FakeClient) == 0
     assert FakeClient.instances == []
+
+
+def test_stop_records_a_local_extraction_turn_under_its_job(tmp_path):
+    agent_dir = _pulled(tmp_path)
+    (agent_dir / ".local-extraction.json").write_text(json.dumps(
+        {"callId": "lc_" + "1" * 24, "jobId": "ext_" + "2" * 32 + "_"}))
+    transcript = _write_transcript(tmp_path)
+    FakeClient.instances.clear()
+    hook = _hook(agent_dir, hook_event_name="SubagentStop", agent_transcript_path=str(transcript),
+                 last_assistant_message="Emitted 12 documents.")
+    assert hooks.main(["stop"], stream=io.StringIO(json.dumps(hook)), client_factory=FakeClient) == 0
+    (client,) = FakeClient.instances
+    (_name, args), = _records(client)
+    assert args["extraction_job_id"] == "ext_" + "2" * 32 + "_"
+    assert args["extraction_call_id"] == "lc_" + "1" * 24
+
+
+def test_stop_sends_the_record_while_the_turns_files_download(tmp_path, monkeypatch):
+    """The record goes once the platform's final check has answered, beside the downloads, not after them (it was
+    the last 3 s of every turn): the hook takes about the longer of the two, and the record is still sent."""
+    import soleon_progress
+    agent_dir = _pulled(tmp_path)
+    (agent_dir / ".local-turn.json").write_text(json.dumps(
+        {"turn": "hookturn0001", "agentId": "ae6c9a15e98175395", "startedAt": time.time() - 30, "source": "hook"}))
+    events = []
+
+    class Slow(FakeClient):
+        def call_tool(self, name, arguments):
+            if name == "check_agent_progress":
+                self.calls.append((name, arguments))
+                return {"status": 200, "state": "done", "call_id": "lc_" + "e" * 24, "op": "progress_check",
+                        "result": {"enabled": False, "final": True,
+                                   "files": [{"name": "a.svg", "source": "platform", "url": "https://signed/a"}]}}
+            events.append(("record-start", time.monotonic()))
+            time.sleep(0.4)
+            return super().call_tool(name, arguments)
+
+    def download(url, target, opener=None):
+        time.sleep(0.4)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"svg")
+        events.append(("download-end", time.monotonic()))
+        return True
+
+    monkeypatch.setattr(soleon_progress, "_download", download)
+    FakeClient.instances.clear()
+    hook = _hook(agent_dir, hook_event_name="SubagentStop", agent_transcript_path=str(_write_transcript(tmp_path)),
+                 last_assistant_message="I found the TechCrunch newsletter. Summary: ...")
+    t0 = time.monotonic()
+    assert hooks.main(["stop"], stream=io.StringIO(json.dumps(hook)), client_factory=Slow) == 0
+    took = time.monotonic() - t0
+    (client,) = FakeClient.instances
+    assert len(_records(client)) == 1 and (agent_dir / "delivered" / "a.svg").read_bytes() == b"svg"
+    when = dict(events)
+    assert when["record-start"] < when["download-end"] and took < 0.75

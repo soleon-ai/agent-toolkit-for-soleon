@@ -20,8 +20,8 @@ All 26 — every active scope family:
 ```
 soleon-mcp/agent.read        soleon-mcp/agent.write     soleon-mcp/agent.deploy
 soleon-mcp/agent.delete      soleon-mcp/agent.invoke    soleon-mcp/agent.prod
-soleon-mcp/agent.approve
-soleon-mcp/channel.read      soleon-mcp/channel.write   soleon-mcp/channel.prod
+soleon-mcp/agent.approve     soleon-mcp/channel.read    soleon-mcp/channel.write
+soleon-mcp/channel.prod
 soleon-mcp/mcp.read          soleon-mcp/mcp.write       soleon-mcp/mcp.prod
 soleon-mcp/kb.read           soleon-mcp/kb.write        soleon-mcp/observability.read
 soleon-mcp/eval.read         soleon-mcp/eval.run        soleon-mcp/usage.read
@@ -207,6 +207,29 @@ Use this, not the platform's `run_eval_checks` / `run_eval_suite`, while you tun
 platform eval starts a full agent session per case, and the Cost tab charges
 each case its share of the runtime on top of its tokens.
 
+**Progress messages and files work locally.** When the agent's Progress
+messages setting (Loop tab) is On demand, Key milestones or Verbose, a local
+run sends them the way a live turn does (`bin/soleon_progress.py`, a
+PostToolUse hook): after each tool call the platform is asked whether the
+person should be told something now — the agent's decision model decides and
+the agent's own model writes the message (`check_agent_progress`) — and a
+message is shown in the terminal as `Progress message from <agent>: …`. The
+agent is told what was sent, so its answer does not repeat it. The hook
+makes no network call itself (a detached worker asks), so the agent is never
+held up; a message appears one step after the step it reports.
+Each check and message is recorded under the turn in Traces and charged to
+the agent, as on Soleon.
+
+A file the agent hands over is really delivered: it is saved under
+`.soleon/agents/<slug>/delivered/` and its path is printed. A file goes with a
+progress message only when the decision picks it (the message is about that
+file, or an instruction says to send it), and **every** handed-over file is
+saved when the run ends, as the final answer carries them on Soleon — in its
+newest version, with the Progress messages setting on or off. `attach_file` on
+a file the agent wrote in its local workspace is handled on your machine (the
+platform's copy of the workspace does not have it); a file a platform tool made
+(a deck, a sheet, a screenshot) is downloaded.
+
 **What is NOT emulated** (platform-only, listed read-only in `config.json` and
 in the pull summary): channels, the daily token budgets, schedules, guardrails,
 online-eval sampling. The **Per Message Token Budget is enforced** the way Soleon
@@ -301,7 +324,7 @@ may consent to the whole surface; what it can actually reach is still decided by
 your Soleon permissions on every request.
 
 The install prompt offers a **Soleon MCP server URL**, defaulting to the dev system
-(`https://mcp-dev.oppizi.com/mcp`). Point it at another environment to work there;
+(`https://mcp-dev.soleon.ai/mcp`). Point it at another environment to work there;
 switch any time via `/plugin` → reconfigure → change the URL → `/reload-plugins`,
 then sign in again (sessions are per-environment).
 
@@ -350,7 +373,7 @@ from your keychain and can be deleted.
 - `test-draft-in-chat` — Try your draft in the test chat
 - `read-skills` — List and read an agent's skills
 - `edit-skill` — Add or rewrite one of the agent's skills
-- `browse-knowledge` — Find and read a knowledge base
+- `browse-knowledge` — Search and read a knowledge base
 - `see-agent-tools` — See an agent's tools and tool servers
 - `attach-tool-server` — Give an agent a tool server
 - `tool-switches` — Switch single tools on or off, and set approval
@@ -373,11 +396,11 @@ from your keychain and can be deleted.
 From the GitHub marketplace:
 
 ```
-/plugin marketplace add oppizi/agent-toolkit-for-soleon
+/plugin marketplace add soleon-ai/agent-toolkit-for-soleon
 /plugin install soleon@agent-toolkit-for-soleon
 ```
 
-Or from a local checkout of [oppizi/agent-toolkit-for-soleon](https://github.com/oppizi/agent-toolkit-for-soleon):
+Or from a local checkout of [soleon-ai/agent-toolkit-for-soleon](https://github.com/soleon-ai/agent-toolkit-for-soleon):
 
 ```
 /plugin marketplace add ./agent-toolkit-for-soleon
@@ -386,6 +409,47 @@ Or from a local checkout of [oppizi/agent-toolkit-for-soleon](https://github.com
 
 (The only contents that matter at runtime are this directory's
 `contract.json`, `bin/`, `hooks/`, and `skills/`.)
+
+### Getting updates without a new session
+
+Claude Code does not refresh a GitHub marketplace by itself: auto-update is
+off for every marketplace Anthropic does not publish. Turn it on once in
+`/plugin` → **Marketplaces** → `agent-toolkit-for-soleon` → auto-update, or
+refresh by hand. Then, in the running session:
+
+| What changed | What to run |
+|---|---|
+| A skill, hook or script (a new plugin version) | `/plugin marketplace update agent-toolkit-for-soleon`, then `/reload-plugins` |
+| A new Soleon tool, or a tool's description or inputs | `/mcp` → soleon → Reconnect (the server cannot announce a changed tool list) |
+| What an existing tool does | nothing: every call reaches the live server |
+
+In the VS Code extension, a conversation keeps the Claude Code build it was
+opened with. If a reconnect still shows the old tools, run **Developer:
+Reload Window** and reopen the conversation.
+
+You don't have to remember any of this: the plugin checks for you
+(`bin/soleon_freshness.py`). When a newer toolkit is published, when Soleon's
+tools change after your session connected, or when a newer Claude Code build
+is installed than the one this conversation runs, the next prompt shows one
+line naming the command to run, once per change. It never runs the command
+itself, and a prompt never waits for it: the reads happen in a background
+process at most every 10 minutes.
+
+### Testing a tool from a terminal
+
+`bin/soleon_call.py` calls one Soleon tool with your own Claude Code sign-in,
+so a new tool can be tried the moment it is deployed, before any session
+reconnects:
+
+```
+python3 bin/soleon_call.py --list --grep knowledge
+python3 bin/soleon_call.py search_knowledge_base '{"kb_id": "2ebb3c747a88", "query": "delete order"}'
+python3 bin/soleon_call.py get_agent @args.json --server-url https://mcp.oppizi.com/mcp
+```
+
+It prints the tool's JSON answer, follows an agent tool call that answers
+`pending` to its end, and exits 1 on an error answer, 3 on a missing or
+rejected sign-in, 4 when the server cannot be reached.
 
 ## Use
 

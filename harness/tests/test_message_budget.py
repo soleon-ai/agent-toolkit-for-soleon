@@ -89,21 +89,33 @@ def _pulled(tmp_path, budget=100000, enabled=None):
     return agent_dir
 
 
-MSG = "prompt:p1"
+#: The message of agent run a1 for prompt p1 (each run of the agent is its own message).
+MSG = "prompt:p1:a1"
 
 
 def _hook(tmp_path, agent_id="a1", agent_type=SLUG, tool="mcp__soleon-agent-tools__mcp_gmail_read",
-          prompt_id="p1"):
+          prompt_id="p1", tool_use_id=None, mode=None, event="PreToolUse"):
     session = tmp_path / "sessions" / "s1.jsonl"
-    return {"session_id": "s1", "transcript_path": str(session), "cwd": str(tmp_path),
-            "agent_id": agent_id, "agent_type": agent_type, "hook_event_name": "PreToolUse",
+    hook = {"session_id": "s1", "transcript_path": str(session), "cwd": str(tmp_path),
+            "agent_id": agent_id, "agent_type": agent_type, "hook_event_name": event,
             "tool_name": tool, "prompt_id": prompt_id}
+    if tool_use_id:
+        hook["tool_use_id"] = tool_use_id
+    if mode:
+        hook["permission_mode"] = mode
+    return hook
 
 
 def _agent_spend(tmp_path, tokens_per_call, calls=1, agent_id="a1"):
     path = tmp_path / "sessions" / "s1" / "subagents" / "agent-{}.jsonl".format(agent_id)
     _transcript(path, [_call("m%d" % i, ["tool_use"], inp=tokens_per_call, read=0, write=0, out=0)
                        for i in range(calls)])
+
+
+def _only_state(agent_dir):
+    messages = mb.Ledger(agent_dir)._load()
+    assert len(messages) == 1, messages
+    return next(iter(messages.values()))
 
 
 def _run_agent_hook(hook, capsys):
@@ -314,7 +326,7 @@ def test_a_helpers_calls_are_booked_as_they_stream_and_settled_from_its_total(tm
     finally:
         mb.Ledger.note_helper = orig
     assert seen == [30000, 30000, 65000, 64500 - 54000 + 875 + 500]  # settled: FINAL, cache-weighted
-    state = json.loads((agent_dir / mb.LEDGER_NAME).read_text())
+    state = _only_state(agent_dir)
     assert list(state["helpers"].values()) == [11875]
     # The ledger names the helper that spent it.
     assert re.fullmatch(re.escape(WRAPPER["name"]) + r"-[0-9a-f]{12}", list(state["helpers"])[0])
@@ -325,7 +337,7 @@ def test_a_helper_that_dies_keeps_the_spend_it_streamed(tmp_path):
     runner, _ = _runner(agent_dir, events=[_assistant("m1", 42000)])
     out = runner.run(WRAPPER, "x", approved=False, turn="t1")
     assert out.get("isError")
-    assert list(json.loads((agent_dir / mb.LEDGER_NAME).read_text())["helpers"].values()) == [42000]
+    assert list(_only_state(agent_dir)["helpers"].values()) == [42000]
 
 
 def test_with_the_budget_off_a_helper_runs_as_before(tmp_path):
@@ -359,7 +371,7 @@ def test_a_helper_joins_the_message_of_the_call_that_started_it(tmp_path, capsys
     runner.run(WRAPPER, "x", approved=False, turn="t1")
     hook_cmd = json.loads(dict(zip(calls[0][0], calls[0][0][1:]))["--settings"])["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
     assert "--message prompt:p1" in hook_cmd
-    assert json.loads((agent_dir / mb.LEDGER_NAME).read_text())["helpers"]
+    assert _only_state(agent_dir)["helpers"]
 
 
 def test_a_stale_message_is_not_joined(tmp_path):
@@ -399,6 +411,23 @@ def test_the_next_prompt_is_a_new_message(tmp_path, capsys):
     assert out == ""
 
 
+def test_two_runs_of_the_agent_for_one_prompt_are_two_messages(tmp_path, capsys):
+    """An eval suite runs the agent once per eval for ONE prompt of the person.
+    On Soleon each eval is its own message; 2026-11-17 four such runs shared one
+    allowance and each was refused after ~98k tokens."""
+    _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 60000, agent_id="a1")
+    _, out = _run_agent_hook(_hook(tmp_path, agent_id="a1"), capsys)
+    assert out == ""
+    _agent_spend(tmp_path, 60000, agent_id="a2")
+    _, out = _run_agent_hook(_hook(tmp_path, agent_id="a2"), capsys)
+    assert out == ""                                    # 60k of its own, not 120k
+    # ...while a resumed run keeps its message and its spend
+    _agent_spend(tmp_path, 90000, agent_id="a2")
+    _, out = _run_agent_hook(_hook(tmp_path, agent_id="a2"), capsys)
+    assert "deny" in out
+
+
 def test_a_subagent_of_something_that_is_not_pulled_is_untouched(tmp_path, capsys):
     _pulled(tmp_path, budget=1000)
     _agent_spend(tmp_path, 10_000_000, agent_id="x")
@@ -413,3 +442,299 @@ def test_a_worker_server_told_its_turn_never_mints_its_own(tmp_path):
     path.write_text(json.dumps({"turn": "hook-turn", "agentId": "a1", "startedAt": 0}))
     assert shim.TurnTracker(str(path), fixed="t1").current() == "t1"
     assert json.loads(path.read_text())["turn"] == "hook-turn"     # the agent's file is not overwritten
+
+
+def test_an_extraction_jobs_save_tool_always_passes_and_its_reads_ask(tmp_path, capsys):
+    """An extraction job works to its own budget, the agent's spend included
+    (the platform counts it). Past 85% its reads go to the person for a waiver,
+    but emit_document always passes: holding it back would save nothing."""
+    agent_dir = _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 90000)
+    (agent_dir / mb.EXTRACTION_FILE).write_text(json.dumps({"callId": "lc_x", "jobId": "ext_y"}))
+    save = _hook(tmp_path, tool="mcp__soleon-agent-tools__emit_document", tool_use_id="t-save")
+    assert _run_agent_hook(save, capsys) == (0, "")
+    rc, out = _run_agent_hook(_hook(tmp_path, tool_use_id="t-read"), capsys)
+    decision = json.loads(out)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "ask"
+    assert "extraction job's token budget" in decision["permissionDecisionReason"]
+    assert "rest of this extraction job" in decision["permissionDecisionReason"]
+    (agent_dir / mb.EXTRACTION_FILE).unlink()
+    _, out = _run_agent_hook(_hook(tmp_path, tool="mcp__soleon-agent-tools__emit_document",
+                                   tool_use_id="t-save2"), capsys)
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask", \
+        "outside an extraction job emit_document is an ordinary tool"
+
+
+def test_the_extraction_file_name_matches_the_tools_server():
+    import soleon_agent_tools_mcp as shim
+    assert mb.EXTRACTION_FILE == shim.EXTRACTION_FILE
+
+
+def test_an_extraction_job_works_to_its_own_budget_not_the_message_budget(tmp_path):
+    """2026-11-21: on the platform an extraction runs to its source's
+    tokenBudgetMax; locally two refreshes stopped at the agent's 500,000
+    per-message default while their source allowed 2,000,000."""
+    (tmp_path / "config.json").write_text(json.dumps({"agents": {}}), encoding="utf-8")
+    assert mb.budget_of(tmp_path) == mb.DEFAULT_LIMIT
+    (tmp_path / mb.EXTRACTION_FILE).write_text(
+        json.dumps({"callId": "lc_x", "jobId": "ext_y", "tokenBudget": 2_000_000}), encoding="utf-8")
+    assert mb.budget_of(tmp_path) == 2_000_000
+    (tmp_path / mb.EXTRACTION_FILE).write_text(json.dumps({"callId": "lc_x", "jobId": "ext_y"}),
+                                               encoding="utf-8")
+    assert mb.budget_of(tmp_path) == mb.DEFAULT_LIMIT, "a job file without a budget changes nothing"
+
+
+def test_the_budget_and_the_extraction_scripts_share_one_file_name():
+    assert mb.EXTRACTION_FILE == shim.EXTRACTION_FILE
+
+
+# --- waiving the budget, with the person's approval --------------------------------
+
+def _run_post_hook(hook, capsys):
+    rc = mb.main(["agent-posttool"], stream=io.StringIO(json.dumps(hook)))
+    return rc, capsys.readouterr().out.strip()
+
+
+def _helper_decision(agent_dir, capsys, message=MSG):
+    mb.main(["helper-pretool", "--agent-dir", str(agent_dir), "--message", message, "--run", "r1"],
+            stream=io.StringIO(json.dumps({"tool_name": "mcp__soleon-agent-tools__search_emails"})))
+    out = capsys.readouterr().out.strip()
+    return json.loads(out)["hookSpecificOutput"]["permissionDecision"] if out else None
+
+
+@pytest.mark.parametrize("mode", ["default", "bypassPermissions", "acceptEdits", None])
+def test_at_the_wind_down_point_the_person_is_asked_to_waive_the_budget(tmp_path, capsys, mode):
+    """Dan 2026-11-22: a local run may go past the budget, but only with a
+    person's approval. Claude Code's own prompt asks; nothing else answers it
+    (bypass mode, allow rules and --allowedTools were tested not to)."""
+    agent_dir = _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 85000)
+    rc, out = _run_agent_hook(_hook(tmp_path, tool_use_id="t1", mode=mode), capsys)
+    decision = json.loads(out)["hookSpecificOutput"]
+    assert rc == 0 and decision["permissionDecision"] == "ask"
+    reason = decision["permissionDecisionReason"]
+    assert "85,000 of its 100,000-token Per Message Token Budget" in reason
+    assert "approve this call and the budget is off for the rest of this message" in reason
+    assert "do not call any more tools" in reason and "answer now" in reason, \
+        "a -p run denies the ask and the model reads this reason: it must say what to do"
+    assert mb.Ledger(agent_dir).state(MSG)["asked"] == ["t1"]
+
+
+def test_with_no_one_to_ask_the_call_is_refused_outright(tmp_path, capsys):
+    """dontAsk denies an ask without the reason, so it gets the plain refusal."""
+    agent_dir = _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 85000)
+    _, out = _run_agent_hook(_hook(tmp_path, tool_use_id="t1", mode="dontAsk"), capsys)
+    decision = json.loads(out)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert decision["permissionDecisionReason"].startswith("per-message token budget exhausted")
+    assert not mb.Ledger(agent_dir).state(MSG).get("asked")
+
+
+def test_an_approved_call_waives_the_budget_for_the_rest_of_the_message(tmp_path, capsys):
+    """The asked call RAN (PostToolUse fires only for a call that ran), so the
+    person approved it: the agent and its helpers go on with no budget."""
+    agent_dir = _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 85000)
+    _run_agent_hook(_hook(tmp_path, tool_use_id="t1", mode="default"), capsys)
+    assert _helper_decision(agent_dir, capsys) == "deny", "before the approval a helper is held"
+    rc, out = _run_post_hook(_hook(tmp_path, tool_use_id="t1", mode="default", event="PostToolUse"), capsys)
+    assert rc == 0 and "off for the rest of this run" in json.loads(out)["systemMessage"]
+    _agent_spend(tmp_path, 900000)
+    assert _run_agent_hook(_hook(tmp_path, tool_use_id="t2", mode="default"), capsys) == (0, "")
+    assert _helper_decision(agent_dir, capsys) is None
+
+
+def test_a_refused_ask_waives_nothing_and_the_next_call_asks_again(tmp_path, capsys):
+    agent_dir = _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 85000)
+    _run_agent_hook(_hook(tmp_path, tool_use_id="t1", mode="default"), capsys)
+    # refused: the call never ran, so no PostToolUse for t1
+    _, out = _run_agent_hook(_hook(tmp_path, tool_use_id="t2", mode="default"), capsys)
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert not mb.Ledger(agent_dir).state(MSG)["waived"]
+
+
+def test_a_call_that_was_never_asked_about_waives_nothing(tmp_path, capsys):
+    """Calls under the line run without a prompt; their PostToolUse is not an approval."""
+    agent_dir = _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 1000)
+    _run_agent_hook(_hook(tmp_path, tool_use_id="t1", mode="default"), capsys)
+    assert _run_post_hook(_hook(tmp_path, tool_use_id="t1", event="PostToolUse"), capsys) == (0, "")
+    assert not mb.Ledger(agent_dir).state(MSG)["waived"]
+    _agent_spend(tmp_path, 85000)
+    _, out = _run_agent_hook(_hook(tmp_path, tool_use_id="t2", mode="default"), capsys)
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+def test_a_waiver_ends_with_its_message(tmp_path, capsys):
+    _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 85000)
+    _run_agent_hook(_hook(tmp_path, tool_use_id="t1", mode="default"), capsys)
+    _run_post_hook(_hook(tmp_path, tool_use_id="t1", event="PostToolUse"), capsys)
+    _agent_spend(tmp_path, 85000, agent_id="a2")
+    _, out = _run_agent_hook(_hook(tmp_path, agent_id="a2", tool_use_id="t2", prompt_id="p2",
+                                   mode="default"), capsys)
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+def test_another_messages_approval_leaves_the_ledger_alone(tmp_path):
+    agent_dir = _pulled(tmp_path, budget=100000)
+    ledger = mb.Ledger(agent_dir)
+    ledger.note_helper(MSG, "r1", 70000)
+    ledger.note_ask(MSG, "t1")
+    assert ledger.confirm_ask("prompt:other:a9", "t1") is False
+    assert set(ledger._load()) == {MSG}
+    state = ledger.state(MSG)
+    assert state["message"] == MSG and state["helpers"] == {"r1": 70000} and not state["waived"]
+
+
+def test_the_plugin_runs_the_approval_hook_after_every_tool_call():
+    hooks = json.loads((BIN.parent / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+    post = [h["command"] for e in hooks["PostToolUse"] if not e.get("matcher") for h in e["hooks"]]
+    assert any('soleon_message_budget.py" agent-posttool' in c for c in post)
+    pre = [h["command"] for e in hooks["PreToolUse"] if not e.get("matcher") for h in e["hooks"]]
+    assert any('soleon_message_budget.py" agent-pretool' in c for c in pre)
+
+
+def _result_in_transcript(tmp_path, tool_use_id, is_error, agent_id="a1"):
+    path = tmp_path / "sessions" / "s1" / "subagents" / "agent-{}.jsonl".format(agent_id)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": tool_use_id, "is_error": is_error,
+             "content": "the person refused" if is_error else "(Bash completed with no output)"}]}}) + "\n")
+
+
+def test_an_approval_is_seen_in_the_transcript_without_the_posttool_hook(tmp_path, capsys):
+    """Claude Code reads a plugin's hook list only when a conversation starts:
+    a conversation begun before agent-posttool existed never runs it. The asked
+    call's SUCCESSFUL result in the agent's transcript is the approval too."""
+    agent_dir = _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 85000)
+    _run_agent_hook(_hook(tmp_path, tool_use_id="t1", mode="default"), capsys)
+    _result_in_transcript(tmp_path, "t1", is_error=False)
+    assert _run_agent_hook(_hook(tmp_path, tool_use_id="t2", mode="default"), capsys) == (0, "")
+    assert mb.Ledger(agent_dir).state(MSG)["waived"] is True
+    assert _helper_decision(agent_dir, capsys) is None
+
+
+def test_a_refusal_in_the_transcript_waives_nothing(tmp_path, capsys):
+    agent_dir = _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 85000)
+    _run_agent_hook(_hook(tmp_path, tool_use_id="t1", mode="default"), capsys)
+    _result_in_transcript(tmp_path, "t1", is_error=True)
+    _, out = _run_agent_hook(_hook(tmp_path, tool_use_id="t2", mode="default"), capsys)
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert not mb.Ledger(agent_dir).state(MSG)["waived"]
+
+
+def test_a_successful_call_that_was_never_asked_about_waives_nothing(tmp_path, capsys):
+    agent_dir = _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 85000)
+    _result_in_transcript(tmp_path, "t0", is_error=False)
+    transcript = mb.subagent_transcript(str(tmp_path / "sessions" / "s1.jsonl"), "a1")
+    assert mb.approved_in_transcripts([transcript], ["t1"]) is None
+    assert mb.approved_in_transcripts([transcript], ["t0"]) == "t0"
+    _run_agent_hook(_hook(tmp_path, tool_use_id="t1", mode="default"), capsys)
+    _, out = _run_agent_hook(_hook(tmp_path, tool_use_id="t2", mode="default"), capsys)
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert not mb.Ledger(agent_dir).state(MSG)["waived"]
+
+
+# --- the ledger across processes, prompts and runs (2026-11-22) ------------------------
+
+def test_a_run_keeps_its_message_when_a_later_call_carries_a_new_prompt_id(tmp_path, capsys):
+    """2026-11-22: an extraction job ran in the background; the person's
+    approval came back on a call stamped with the conversation's NEW prompt id.
+    Keyed by that id, the run started a new message at zero and the approval
+    was never recorded."""
+    agent_dir = _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 85000)
+    _run_agent_hook(_hook(tmp_path, tool_use_id="t1", mode="default"), capsys)
+    _run_post_hook(_hook(tmp_path, tool_use_id="t1", prompt_id="p2", event="PostToolUse"), capsys)
+    assert mb.Ledger(agent_dir).state(MSG)["waived"] is True
+    _agent_spend(tmp_path, 900000)
+    assert _run_agent_hook(_hook(tmp_path, tool_use_id="t2", prompt_id="p3", mode="default"), capsys) == (0, "")
+    assert set(mb.Ledger(agent_dir)._load()) == {MSG}
+
+
+def test_two_runs_at_once_keep_their_own_state(tmp_path, capsys):
+    """Two runs of one agent at once (an eval suite, a refresh's two jobs)
+    used to reset each other's ledger on every call, dropping helpers' spend."""
+    agent_dir = _pulled(tmp_path, budget=100000)
+    ledger = mb.Ledger(agent_dir)
+    _agent_spend(tmp_path, 1000, agent_id="a1")
+    _agent_spend(tmp_path, 1000, agent_id="a2")
+    _run_agent_hook(_hook(tmp_path, agent_id="a1"), capsys)
+    ledger.note_helper(MSG, "r1", 84000)
+    _run_agent_hook(_hook(tmp_path, agent_id="a2"), capsys)
+    _, out = _run_agent_hook(_hook(tmp_path, agent_id="a1"), capsys)
+    assert "used=85000" in out
+    assert ledger.state("prompt:p1:a2")["helpers"] == {}
+
+
+def test_a_ledger_written_by_an_older_toolkit_still_reads(tmp_path, capsys):
+    agent_dir = _pulled(tmp_path, budget=100000)
+    (agent_dir / mb.LEDGER_NAME).write_text(json.dumps(
+        {"message": MSG, "runs": {}, "helpers": {"r1": 90000}, "touchedAt": None,
+         "asked": [], "waived": False}))
+    _agent_spend(tmp_path, 1000)
+    _, out = _run_agent_hook(_hook(tmp_path), capsys)
+    assert "used=91000" in out
+
+
+def test_an_old_message_is_dropped_from_the_ledger(tmp_path):
+    agent_dir = _pulled(tmp_path)
+    clock = [1000.0]
+    ledger = mb.Ledger(agent_dir, now=lambda: clock[0])
+    ledger.note_helper("prompt:old:a0", "r1", 5)
+    clock[0] += mb.KEEP_S + 1
+    ledger.note_helper(MSG, "r1", 5)
+    assert set(ledger._load()) == {MSG}
+
+
+_WRITER = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import soleon_message_budget as mb
+ledger = mb.Ledger(sys.argv[2])
+for i in range(int(sys.argv[4])):
+    ledger.note_helper(sys.argv[3], "w{}-{}".format(sys.argv[5], i), 1)
+    ledger.state(sys.argv[3])
+"""
+
+
+def test_parallel_hook_processes_lose_no_update(tmp_path):
+    """Every tool call starts its own hook process, and a turn's parallel calls
+    run at once. 2026-11-22 on Windows: `[WinError 32]` from os.replace on most
+    calls of an extraction job, so the budget went unchecked."""
+    import subprocess
+    agent_dir = _pulled(tmp_path)
+    script = tmp_path / "writer.py"
+    script.write_text(_WRITER)
+    procs = [subprocess.Popen([sys.executable, str(script), str(BIN), str(agent_dir), MSG, "15", str(n)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) for n in range(6)]
+    errors = [p.communicate(timeout=120)[1].decode("utf-8", "replace") for p in procs]
+    assert all(p.returncode == 0 for p in procs), errors
+    assert len(mb.Ledger(agent_dir).state(MSG)["helpers"]) == 90
+
+
+def test_a_helper_held_by_the_budget_says_the_person_can_waive_it(tmp_path, capsys):
+    agent_dir = _pulled(tmp_path, budget=100000)
+    mb.Ledger(agent_dir).note_helper(MSG, "r1", 90000)
+    mb.main(["helper-pretool", "--agent-dir", str(agent_dir), "--message", MSG, "--run", "r1"],
+            stream=io.StringIO(json.dumps({"tool_name": "x"})))
+    reason = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "the person can waive the budget" in reason and "hand the rest out again" in reason
+
+
+def test_an_approval_tells_the_agent_the_budget_is_off(tmp_path, capsys):
+    """2026-11-22: approved, the extractor still wrote "most of the shared
+    budget is spent, so I am moving to writing" — nothing told the model."""
+    _pulled(tmp_path, budget=100000)
+    _agent_spend(tmp_path, 85000)
+    _run_agent_hook(_hook(tmp_path, tool_use_id="t1", mode="default"), capsys)
+    _, out = _run_post_hook(_hook(tmp_path, tool_use_id="t1", event="PostToolUse"), capsys)
+    context = json.loads(out)["hookSpecificOutput"]
+    assert context["hookEventName"] == "PostToolUse"
+    assert "budget: it is off" in context["additionalContext"]

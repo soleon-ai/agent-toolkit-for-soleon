@@ -97,7 +97,9 @@ def test_initialize_and_tools_list_match_the_platform_surface(server):
 def test_write_read_edit_list_round_trip(server):
     s, root, _ = server
     w = s.call("write_file", path="notes/todo.md", content="- milk\n- eggs\n")
-    assert "isError" not in w and "Successfully wrote 14 bytes" in text_of(w)
+    assert "isError" not in w and text_of(w) == (
+        "Created notes/todo.md with 14 characters. The file holds exactly the content you passed, so there is "
+        "no need to read it back.")
     assert (root / "notes" / "todo.md").read_text() == "- milk\n- eggs\n"
     r = s.call("read_file", path="notes/todo.md")
     assert text_of(r).startswith("1| - milk\n2| - eggs\n")
@@ -105,7 +107,7 @@ def test_write_read_edit_list_round_trip(server):
     r2 = s.call("read_file", path="notes/todo.md", offset=2, limit=1)
     assert text_of(r2).startswith("2| - eggs")
     e = s.call("edit_file", path="notes/todo.md", old_text="- eggs", new_text="- bread")
-    assert "Successfully edited" in text_of(e)
+    assert text_of(e) == "Successfully edited notes/todo.md"
     assert (root / "notes" / "todo.md").read_text() == "- milk\n- bread\n"
     miss = s.call("edit_file", path="notes/todo.md", old_text="- cheese", new_text="x")
     assert miss.get("isError") is True and "old_text not found" in text_of(miss)
@@ -138,7 +140,7 @@ def test_readable_extra_root_is_read_only(server):
     r = s.call("read_file", path=str(skills / "cite" / "SKILL.md"))
     assert "isError" not in r and "1| # Cite" in text_of(r)
     w = s.call("write_file", path=str(skills / "cite" / "SKILL.md"), content="hacked")
-    assert w.get("isError") is True and "read-only" in text_of(w)
+    assert w.get("isError") is True and "outside writable directory" in text_of(w)
     assert (skills / "cite" / "SKILL.md").read_text() == "# Cite\n"
     e = s.call("edit_file", path=str(skills / "cite" / "SKILL.md"), old_text="Cite", new_text="X")
     assert e.get("isError") is True
@@ -271,3 +273,102 @@ def test_a_read_only_server_publishes_and_serves_reads_only(tmp_path):
     assert [t["name"] for t in listed["result"]["tools"]] == ["read_file", "list_dir"]
     refused = ws_mod.call_tool(ws, "write_file", {"path": "x", "content": "y"}, tools=list(ws_mod.READ_ONLY_TOOLS))
     assert refused["isError"] is True and not (tmp_path / "x").exists()
+
+
+# --- the platform's paths, words and definitions (local runs as simulations) ------
+
+def _pulled_agent(tmp_path):
+    agent = tmp_path / "agent"
+    (agent / "workspace").mkdir(parents=True)
+    (agent / "skills" / "brief" / "references").mkdir(parents=True)
+    (agent / "skills" / "brief" / "SKILL.md").write_text("# Brief\n", encoding="utf-8")
+    (agent / "skills" / "brief" / "references" / "1-brief.md").write_text("Step one.\n", encoding="utf-8")
+    (agent / "skills" / "brief" / "skill.json").write_text("{}", encoding="utf-8")
+    (agent / "config.json").write_text('{"evals": "the answers"}', encoding="utf-8")
+    return agent, ws_mod.Workspace(str(agent / "workspace"), config_dir=str(agent))
+
+
+def test_the_skills_are_read_at_the_containers_path(tmp_path):
+    """The prompt and the skills name /app/agent-config/skills/...; a local run reads them there, as the
+    platform agent does (2026-11-29: every first read failed "outside allowed directory" when the prompt
+    named local paths and the skills named the container's)."""
+    agent, ws = _pulled_agent(tmp_path)
+    out = ws_mod._read_file(ws, path="/app/agent-config/skills/brief/references/1-brief.md")
+    assert out.startswith("1| Step one.") and out.endswith("(End of file — 1 lines total)")
+    assert ws_mod._list_dir(ws, path="/app/agent-config/skills/brief") == "📄 SKILL.md\n📁 references"
+
+
+def test_only_the_skills_of_the_agent_config_are_readable(tmp_path):
+    """resolve_target: config.json carries every standard eval's inputs and rubric, so it stays closed."""
+    agent, ws = _pulled_agent(tmp_path)
+    for path in ("/app/agent-config/config.json", "/app/agent-config", str(agent / "config.json")):
+        assert ws_mod._read_file(ws, path=path) == "Error: Path {} is outside allowed directory".format(path)
+    # the pull's own record of a skill is not a file the container has
+    assert ws_mod._read_file(ws, path="/app/agent-config/skills/brief/skill.json") == (
+        "Error: File not found: /app/agent-config/skills/brief/skill.json")
+    assert ws_mod._write_file(ws, path="/app/agent-config/skills/brief/SKILL.md", content="x") == (
+        "Error: Path /app/agent-config/skills/brief/SKILL.md is outside writable directory")
+    assert (agent / "skills" / "brief" / "SKILL.md").read_text() == "# Brief\n"
+
+
+def test_container_paths_map_on_every_host(tmp_path):
+    """On Windows Path("/mnt/workspace/x") has no drive and reads as relative; the mapping must not care."""
+    root = tmp_path / "ws"
+    assert ws_mod.container_alias("/mnt/workspace/a/b.txt", root) == Path(str(root) + "/a/b.txt")
+    assert ws_mod.container_alias("/app/workspace", root) == Path(str(root))
+    assert ws_mod.container_alias("/app/agent-config/skills/x", root, tmp_path) == Path(str(tmp_path) + "/skills/x")
+    assert ws_mod.container_alias("/app/agent-config/skills/x", root) is None
+    assert ws_mod.container_alias("notes/a.txt", root) is None
+    assert ws_mod._posix_absolute("/mnt/x") and not ws_mod._posix_absolute("notes/a.txt")
+
+
+def test_write_file_is_create_only_unless_overwrite(tmp_path):
+    """filesystem.write_file: an existing file is replaced only with overwrite=true; the refusal is not
+    Error-shaped."""
+    agent, ws = _pulled_agent(tmp_path)
+    assert ws_mod._write_file(ws, path="/mnt/workspace/a.txt", content="one").startswith("Created a.txt with 3")
+    refused = ws_mod._write_file(ws, path="a.txt", content="two")
+    assert refused == ("Not written: a.txt already exists, and nothing was changed. To change part of it, read "
+                       "it and use edit_file; to replace all of it, call write_file again with overwrite=true.")
+    assert ws_mod._write_file(ws, path="a.txt", content="two", overwrite="false").startswith("Not written")
+    assert ws_mod._write_file(ws, path="a.txt", content="two", overwrite=True).startswith("Replaced a.txt with 3")
+    assert (agent / "workspace" / "a.txt").read_text() == "two"
+
+
+def test_a_write_soleon_refused_is_not_made_locally(tmp_path):
+    ws, fake, platform, root, _ = _platform_ws(tmp_path)
+    (root / "a.txt").write_text("old")
+    fake.call = lambda name, args: {"content": [{"type": "text", "text": ws_mod._already_exists("a.txt")}]}
+    out = ws_mod.call_tool(ws, "write_file", {"path": "a.txt", "content": "new"}, platform)
+    assert out["content"][0]["text"].startswith("Not written") and "isError" not in out
+    assert (root / "a.txt").read_text() == "old"
+
+
+def test_a_write_soleon_made_replaces_the_local_copy(tmp_path):
+    ws, fake, platform, root, _ = _platform_ws(tmp_path)
+    (root / "a.txt").write_text("old")
+    ws_mod.call_tool(ws, "write_file", {"path": "a.txt", "content": "new", "overwrite": True}, platform)
+    assert (root / "a.txt").read_text() == "new"
+
+
+def test_the_tools_are_listed_as_the_platforms_model_sees_them(tmp_path):
+    """The pulled definitions (tools.json, kind workspace) with the loop's schema reshaping: a nullable
+    union is the type plus nullable, every object gains properties and required."""
+    pulled = {"result": {"tools": [{"name": "list_dir", "kind": "workspace", "description": "List it.",
+                                    "inputSchema": {"type": "object", "title": "list_dirArguments",
+                                                    "properties": {"path": {"title": "Path", "type": "string"},
+                                                                   "max_entries": {"anyOf": [{"type": "integer"},
+                                                                                             {"type": "null"}],
+                                                                                   "default": None,
+                                                                                   "title": "Max Entries"}},
+                                                    "required": ["path"]}}]}}
+    path = tmp_path / "tools.json"
+    path.write_text(json.dumps(pulled), encoding="utf-8")
+    by = {t["name"]: t for t in ws_mod.platform_tools(str(path))}
+    assert by["list_dir"]["description"] == "List it."
+    assert by["list_dir"]["inputSchema"]["properties"]["max_entries"] == {
+        "default": None, "title": "Max Entries", "type": "integer", "nullable": True}
+    # a tool the pull does not carry keeps the platform's copy shipped here
+    assert by["write_file"]["description"].startswith("Write text content to a file at the given path")
+    assert by["write_file"]["inputSchema"]["properties"]["overwrite"] == {
+        "default": False, "title": "Overwrite", "type": "boolean"}

@@ -137,16 +137,103 @@ class RefreshError(Exception):
     pass
 
 
-def _terminal(client, slug: str, app_env: str, name: str) -> Dict[str, Any]:
+def _terminal(client, slug: str, app_env: str, name: str, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """A local-control read followed to its terminal envelope; raises on
     `state: error` or a platform error so the caller keeps the old file."""
-    envelope = client.call_tool(name, {"slug": slug, "app_env": app_env})
+    envelope = client.call_tool(name, dict({"slug": slug, "app_env": app_env}, **(extra or {})))
     if is_platform_error(envelope):
         raise RefreshError("{}: {}".format(name, describe_error(envelope)))
     envelope = await_control(client, slug, envelope, app_env=app_env)
     if isinstance(envelope, dict) and envelope.get("state") == "error":
         raise RefreshError("{}: {}".format(name, describe_error(envelope)))
     return envelope
+
+
+def current_plugin_root() -> Path:
+    """The plugin running THIS hook — the newest installed version. A pulled
+    agent's subagent file names the plugin folder its tool servers start from,
+    so it must follow this one, never the folder recorded at pull time: a
+    pinned agent never received a plugin update (2026-11-17: three pulled
+    agents still ran 1.0.12 / 1.0.13 after 1.0.17 shipped)."""
+    return Path(os.environ.get("CLAUDE_PLUGIN_ROOT") or Path(__file__).resolve().parents[1])
+
+
+def _same_root(a: Any, b: Path) -> bool:
+    if not a:
+        return False
+    try:
+        return Path(str(a)).resolve() == b.resolve()
+    except OSError:
+        return str(a) == str(b)
+
+
+def _materialize(agent_dir: Path, pull: Dict[str, Any], plugin_root: Path, runner) -> Dict[str, Any]:
+    """Re-write the subagent definition from the files already saved under
+    ``agent_dir`` (no platform reads), with ``plugin_root``'s scripts."""
+    slug = str(pull.get("slug") or agent_dir.name)
+    server_url = str(pull.get("serverUrl") or DEFAULT_SERVER_URL)
+    model = str(pull.get("model") or "sonnet")
+    cmd = [sys.executable, str(plugin_root / "skills" / "pull-agent" / "assets" / "pull_agent.py"), "materialize",
+           "--slug", slug, "--dir", str(agent_dir), "--server-url", server_url, "--model", model,
+           "--plugin-root", str(plugin_root), "--keep-workspace"]
+    if pull.get("channel"):
+        # The channel the pull emulates stays the one the person chose.
+        cmd += ["--channel", str(pull["channel"])]
+    proc = runner(cmd, capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise RefreshError("materialize failed: {}".format((proc.stderr or proc.stdout or "").strip()[-800:]))
+    try:
+        summary = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        summary = {}
+    return summary if isinstance(summary, dict) else {}
+
+
+#: materialize's refusal when a skill file has no text in the saved answers (pull_agent.fill_live_files).
+_NO_TEXT = "have no text in the pulled answers"
+
+
+def _fetch_skill_files(agent_dir: Path, pull: Dict[str, Any], client) -> None:
+    """Save get_agent_skills(content_mode="files") as .pull/skills.json: each skill file's text from the
+    deployed version, which a pull before 1.0.20 never saved."""
+    slug = str(pull.get("slug") or agent_dir.name)
+    app_env = str(pull.get("appEnv") or "dev")
+    skills_env = client.call_tool("get_agent_skills", {"slug": slug, "app_env": app_env, "content_mode": "files"})
+    if is_platform_error(skills_env):
+        raise RefreshError("get_agent_skills: {}".format(describe_error(skills_env)))
+    (agent_dir / doc.PULL_DIR).mkdir(parents=True, exist_ok=True)
+    doc.dump_json(agent_dir / doc.PULL_DIR / "skills.json", skills_env)
+
+
+def follow_plugin(agent_dir: Path, pull: Dict[str, Any], runner=subprocess.run, client=None) -> Optional[str]:
+    """Move a pulled agent onto the running plugin when it names another
+    version's folder; None when it already does. Local files only, except one
+    read of the skill files' texts when the saved answers predate them (a pull
+    before 1.0.20: 2026-11-17, flyer-builder-app's 431 KB engine had none and
+    the move was refused)."""
+    root = current_plugin_root()
+    if _same_root(pull.get("pluginRoot"), root):
+        return None
+    display = str(pull.get("displayName") or pull.get("slug") or agent_dir.name)
+    try:
+        try:
+            _materialize(agent_dir, pull, root, runner)
+        except RefreshError as exc:
+            if client is None or _NO_TEXT not in str(exc):
+                raise
+            _fetch_skill_files(agent_dir, pull, client)
+            _materialize(agent_dir, pull, root, runner)
+    except (RefreshError, SoleonClientError, subprocess.TimeoutExpired) as exc:
+        return "Soleon: {} still runs an older plugin version ({}); moving it failed ({}).".format(
+            display, pull.get("pluginRoot"), exc)
+    # materialize rewrote pull.json (with the new pluginRoot); keep the sync provenance.
+    fresh = doc.load_pull(agent_dir)
+    for key in ("refreshedAt", "refreshedFrom", "draftEtag"):
+        if key in pull and key not in fresh:
+            fresh[key] = pull[key]
+    fresh["pluginRoot"] = str(root)
+    doc.save_pull(agent_dir, fresh)
+    return "Soleon: {} now runs the installed plugin ({}).".format(display, root.name)
 
 
 def refresh(agent_dir: Path, pull: Dict[str, Any], draft_raw: Dict[str, Any], client,
@@ -156,9 +243,8 @@ def refresh(agent_dir: Path, pull: Dict[str, Any], draft_raw: Dict[str, Any], cl
     when a read fails BEFORE anything is written."""
     slug = str(pull.get("slug") or agent_dir.name)
     app_env = str(pull.get("appEnv") or "dev")
-    plugin_root = Path(str(pull.get("pluginRoot") or os.environ.get("CLAUDE_PLUGIN_ROOT") or Path(__file__).resolve().parents[1]))
-    server_url = str(pull.get("serverUrl") or DEFAULT_SERVER_URL)
-    model = str(pull.get("model") or "sonnet")
+    # The RUNNING plugin, never pull.json's recorded folder (current_plugin_root).
+    plugin_root = current_plugin_root()
     # The subagent file goes where materialize puts it TODAY (the user scope,
     # ~/.claude/agents/), never where an older pull.json says it went. The
     # first version of this hook re-used pull.json's `subagentFile` — a
@@ -173,39 +259,51 @@ def refresh(agent_dir: Path, pull: Dict[str, Any], draft_raw: Dict[str, Any], cl
     config_env = client.call_tool("get_agent_config", {"slug": slug, "app_env": app_env})
     if is_platform_error(config_env):
         raise RefreshError("get_agent_config: {}".format(describe_error(config_env)))
-    skills_env = client.call_tool("get_agent_skills", {"slug": slug, "app_env": app_env, "content_mode": "full"})
+    # "files": each skill file's text from the deployed version, which materialize needs for a file a
+    # draft keeps by path or one over 64 KB (1.0.20).
+    skills_env = client.call_tool("get_agent_skills", {"slug": slug, "app_env": app_env, "content_mode": "files"})
     if is_platform_error(skills_env):
         raise RefreshError("get_agent_skills: {}".format(describe_error(skills_env)))
     sync_env = client.call_tool("sync_draft_test_chat", {"slug": slug, "app_env": app_env})
     if is_platform_error(sync_env):
         raise RefreshError("sync_draft_test_chat: {}".format(describe_error(sync_env)))
     tools_env = _terminal(client, slug, app_env, "list_agent_tools")
-    prompt_env = _terminal(client, slug, app_env, "get_agent_system_prompt")
+    # What this server can build for the emulated channel, read again each refresh: a server updated since the
+    # pull starts building the channel's prompt and answering turn starts without a re-pull.
+    import soleon_platform_offer as offer
+    lister = getattr(client, "list_tools", None)  # a client that cannot list leaves the support unread
+    try:
+        support: Optional[Dict[str, bool]] = offer.support(lister()) if lister else None
+    except SoleonClientError:
+        support = None
+    if support is None:
+        # Unread now: the pull's earlier record stands, so the prompt is built as the record says it can be
+        # (and materialize words what it holds).
+        recorded = doc.load_json(agent_dir / doc.PULL_DIR / offer.PLATFORM_FILE) \
+            if (agent_dir / doc.PULL_DIR / offer.PLATFORM_FILE).is_file() else None
+        support = recorded if isinstance(recorded, dict) and "promptChannel" in recorded else None
+    channel = str(pull.get("channel") or "")
+    prompt_env = _terminal(client, slug, app_env, "get_agent_system_prompt",
+                           {"channel": channel} if channel and support and support["promptChannel"] else None)
 
     pull_dir = agent_dir / doc.PULL_DIR
     pull_dir.mkdir(parents=True, exist_ok=True)
+    if support is not None:
+        doc.dump_json(pull_dir / offer.PLATFORM_FILE, support)
     doc.dump_json(pull_dir / doc.DRAFT_SNAPSHOT, draft_raw)
     doc.dump_json(pull_dir / "config.json", config_env)
     doc.dump_json(pull_dir / "skills.json", skills_env)
     doc.dump_json(agent_dir / "tools.json", tools_env)
     doc.dump_json(agent_dir / "prompt.json", prompt_env)
 
-    cmd = [sys.executable, str(plugin_root / "skills" / "pull-agent" / "assets" / "pull_agent.py"), "materialize",
-           "--slug", slug, "--dir", str(agent_dir), "--server-url", server_url, "--model", model,
-           "--plugin-root", str(plugin_root), "--keep-workspace"]
-    proc = runner(cmd, capture_output=True, text=True, timeout=120, encoding="utf-8", errors="replace")
-    if proc.returncode != 0:
-        raise RefreshError("materialize failed: {}".format((proc.stderr or proc.stdout or "").strip()[-800:]))
-    try:
-        summary = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        summary = {}
+    summary = _materialize(agent_dir, pull, plugin_root, runner)
     # materialize rewrites pull.json; keep the refresh provenance on it.
     fresh = doc.load_pull(agent_dir)
     fresh["refreshedAt"] = _now_iso()
     fresh["refreshedFrom"] = version_of(draft_raw)
+    fresh["pluginRoot"] = str(plugin_root)
     doc.save_pull(agent_dir, fresh)
-    return summary if isinstance(summary, dict) else {}
+    return summary
 
 
 def check_agent(agent_dir: Path, client_factory=SoleonMcpClient, runner=subprocess.run) -> Optional[str]:
@@ -223,16 +321,20 @@ def check_agent(agent_dir: Path, client_factory=SoleonMcpClient, runner=subproce
         client = client_factory(str(pull.get("serverUrl") or DEFAULT_SERVER_URL))
         draft_raw = doc.unwrap(client.call_tool("get_agent_draft", {"slug": slug, "app_env": app_env}))
     except SoleonClientError as exc:
-        return "Soleon: could not check whether {} changed on the platform ({}); using the local copy.".format(display, exc)
+        return _joined(follow_plugin(agent_dir, pull, runner),
+                       "Soleon: could not check whether {} changed on the platform ({}); using the local copy.".format(display, exc))
     if not isinstance(draft_raw, dict) or not isinstance(draft_raw.get("agent"), dict):
         if isinstance(draft_raw, dict) and is_platform_error(draft_raw):
-            return "Soleon: could not check whether {} changed on the platform ({}); using the local copy.".format(
-                display, describe_error(draft_raw))
-        return "Soleon: unexpected get_agent_draft answer for {}; using the local copy.".format(display)
+            return _joined(follow_plugin(agent_dir, pull, runner, client),
+                           "Soleon: could not check whether {} changed on the platform ({}); using the local copy.".format(
+                               display, describe_error(draft_raw)))
+        return _joined(follow_plugin(agent_dir, pull, runner, client),
+                       "Soleon: unexpected get_agent_draft answer for {}; using the local copy.".format(display))
 
     remote, local = version_of(draft_raw), materialized_version_of(pull)
     if remote == local:
-        return None
+        # Same agent; it may still name an older plugin's folder.
+        return follow_plugin(agent_dir, pull, runner, client)
     if (agent_dir / doc.PULL_DIR / doc.CONFLICT_JSON).is_file():
         return ("Soleon: {} changed on the platform ({} → {}) but a save conflict is pending in {} — NOT refreshed. "
                 "Resolve it first: reload theirs with /pull-agent {}, or keep yours with `pull_agent.py adopt-etag` and save again."
@@ -242,9 +344,14 @@ def check_agent(agent_dir: Path, client_factory=SoleonMcpClient, runner=subproce
     except (RefreshError, SoleonClientError, subprocess.TimeoutExpired) as exc:
         return ("Soleon: {} is out of date ({} → {}) but the refresh failed ({}); the local copy is unchanged, so a run "
                 "NOW would use the old rules.").format(display, local, remote, exc)
-    return ("Soleon: {} was out of date ({} → {}); the local copy was refreshed — SOUL.md, config.json, "
-            "{} skill(s), {} eval(s), the system prompt and the subagent definition. workspace/ untouched."
-            ).format(display, local, remote, len(summary.get("skills") or []), len(summary.get("evals") or []))
+    return _joined("Soleon: {} was out of date ({} → {}); the local copy was refreshed — SOUL.md, config.json, "
+                   "{} skill(s), {} eval(s), the system prompt and the subagent definition. workspace/ untouched."
+                   .format(display, local, remote, len(summary.get("skills") or []), len(summary.get("evals") or [])),
+                   *(str(w) for w in summary.get("warnings") or []))
+
+
+def _joined(*messages: Optional[str]) -> str:
+    return " ".join(m for m in messages if m)
 
 
 def main(argv: Optional[List[str]] = None, stream=None, client_factory=SoleonMcpClient, runner=subprocess.run) -> int:

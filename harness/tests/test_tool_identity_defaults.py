@@ -9,10 +9,10 @@ authorized for. The upstream looked that address up in its credential store,
 found nothing, and returned an OAuth consent link, so a healthy connection was
 reported to the person as needing re-authorization.
 
-Three guards, each sufficient on its own:
-  1. the published schema SAYS the default is the connected account;
-  2. a failed call that overrode it gets the cause named;
-  3. the failure signal is the PLATFORM's own ``(MCP tool error: …)`` prefix,
+The published schema stays the platform's own (a local run shows the model
+what the platform shows it). Two guards:
+  1. a failed call that overrode the default gets the cause named;
+  2. the failure signal is the PLATFORM's own ``(MCP tool error: …)`` prefix,
      because an upstream ``isError`` reaches us as a successful result.
 """
 from __future__ import annotations
@@ -42,22 +42,18 @@ def _published(tool=TOOL):
     return shim.published_tools([dict(tool)])[0]
 
 
-def test_the_published_schema_says_the_default_is_the_connected_account():
+def test_the_published_schema_is_the_platforms_own():
+    """The local model sees the parameter exactly as the platform's model does (no local note added to its
+    description); only a FAILED call that overrode the default gets the cause named (below)."""
     prop = _published()["inputSchema"]["properties"]["user_google_email"]
-    assert prop["default"] == "dan@oppizi.com"
-    assert shim.IDENTITY_DEFAULT_NOTE in prop["description"]
-    # the parameter's own words are kept, the note is added to them
-    assert prop["description"].startswith("The user's Google email address.")
-    # a parameter with no email default is untouched
-    assert _published()["inputSchema"]["properties"]["title"]["description"] == \
-        "The title of the new spreadsheet."
+    assert prop == {"type": "string", "description": "The user's Google email address. Required.",
+                    "default": "dan@oppizi.com"}
 
 
-def test_annotating_does_not_mutate_the_caller_s_tool_list():
+def test_publishing_does_not_mutate_the_caller_s_tool_list():
     tools = [dict(TOOL)]
     shim.published_tools(tools)
-    assert "description" not in SCHEMA["properties"]["user_google_email"] or \
-        shim.IDENTITY_DEFAULT_NOTE not in SCHEMA["properties"]["user_google_email"]["description"]
+    assert SCHEMA["properties"]["user_google_email"]["description"] == "The user's Google email address. Required."
 
 
 def test_hint_names_both_addresses_when_the_default_was_overridden():

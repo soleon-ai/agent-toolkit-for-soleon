@@ -43,13 +43,14 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
-DEFAULT_SERVER_URL = "https://mcp-dev.oppizi.com/mcp"
+DEFAULT_SERVER_URL = "https://mcp-dev.soleon.ai/mcp"
 DEFAULT_CREDENTIALS_PATH = os.path.join("~", ".claude", ".credentials.json")
 #: Claude Code's macOS Keychain item (generic password; account = login user).
 KEYCHAIN_SERVICE = "Claude Code-credentials"
@@ -349,6 +350,32 @@ def unwrap_tool_result(rpc: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
+#: Renew a token this many seconds before it expires.
+_RENEW_EARLY_S = 60.0
+
+
+def _expiry_of(entry: Optional[Dict[str, Any]]) -> Optional[float]:
+    expires = (entry or {}).get("expiresAt")
+    if isinstance(expires, bool) or not isinstance(expires, (int, float)) or not expires:
+        return None
+    return float(expires)
+
+
+#: Token-verification failures a tool reports as plain text (PyJWT's expiry
+#: message through libs/authz, 2026-11-18) or as the invalid-token envelope.
+_AUTH_FAILURE_TEXT = ("signature has expired", "token could not be verified", "token has expired")
+
+
+def _is_auth_failure(exc: Exception) -> bool:
+    """The Soleon tool error that means "your token failed verification":
+    `mcp_errors.invalid_token_error` (`stage: auth`) or its plain-text form."""
+    payload = getattr(exc, "payload", None)
+    if isinstance(payload, dict) and payload.get("stage") == "auth":
+        return True
+    text = " ".join(str(v) for v in ((payload or {}).get("text"), (payload or {}).get("detail"), str(exc)) if v)
+    return any(marker in text.lower() for marker in _AUTH_FAILURE_TEXT)
+
+
 class SoleonMcpClient:
     """`call_tool(name, arguments)` against the stateless Soleon MCP."""
 
@@ -368,13 +395,28 @@ class SoleonMcpClient:
         self._next_id = 1
         self._entry: Optional[Dict[str, Any]] = None
         self._token: Optional[str] = None
-        #: ONE refresh per process, whether triggered by a past `expiresAt` or a 401.
-        self._refresh_attempted = False
+        #: When the token in use expires (ms since the epoch), when known.
+        self._expires_at_ms: Optional[float] = None
+        #: The token a refresh already failed for: ONE refresh per token, so a
+        #: rejected refresh is never retried, while a long-running process (the
+        #: knowledge-base loop runs for hours) renews again after every expiry.
+        self._refresh_failed_for: Optional[str] = None
+        #: The agent's tool servers run a step's calls together
+        #: (soleon_parallel.py): one of them reads or renews the token at a time.
+        self._token_lock = threading.RLock()
 
     # -- token -------------------------------------------------------------
 
     def _resolve_token(self) -> str:
+        with self._token_lock:
+            return self._resolve_token_locked()
+
+    def _resolve_token_locked(self) -> str:
         if self._token:
+            if not self._token_override and self._expiring():
+                # Adopt a token another process saved first; else renew it here.
+                if not self._reload_from_store():
+                    self._try_refresh()
             return self._token
         if self._token_override:
             self._token = self._token_override
@@ -383,12 +425,15 @@ class SoleonMcpClient:
         if entry is None:
             raise MissingTokenError(RECONNECT_INSTRUCTION)
         self._entry = entry
-        expires_at = entry.get("expiresAt")
-        if isinstance(expires_at, (int, float)) and expires_at and expires_at / 1000.0 <= time.time():
-            if self._try_refresh():
-                return self._token or ""
         self._token = str(entry["accessToken"])
+        self._expires_at_ms = _expiry_of(entry)
+        if self._expiring():
+            self._try_refresh()
         return self._token
+
+    def _expiring(self) -> bool:
+        """The token in use expires within a minute (False when its expiry is unknown)."""
+        return bool(self._expires_at_ms) and self._expires_at_ms / 1000.0 <= time.time() + _RENEW_EARLY_S
 
     def _reload_from_store(self) -> bool:
         """Adopt a token another process saved since this one read it. Claude
@@ -399,19 +444,37 @@ class SoleonMcpClient:
         next call, 3 s later, worked). True when the store's token is new."""
         if self._token_override:
             return False
+        with self._token_lock:
+            return self._reload_from_store_locked()
+
+    def _reload_from_store_locked(self) -> bool:
         entry = self.store.find_entry(self.server_url)
         fresh = str(entry.get("accessToken") or "") if entry else ""
         if not fresh or fresh == self._token:
             return False
+        expiry = _expiry_of(entry)
+        if expiry and expiry / 1000.0 <= time.time():
+            return False  # the store holds nothing newer than an expired token
         self._entry, self._token = entry, fresh
+        self._expires_at_ms = expiry
         return True
 
-    def _try_refresh(self) -> bool:
-        """ONE refresh_token grant. True when a new access token is in place."""
+    def _try_refresh(self, seen: Optional[str] = None) -> bool:
+        """ONE refresh_token grant per token. True when a new access token is in place.
+        `seen`: the token a call was refused with; when another call has renewed
+        it meanwhile, that renewal is the answer (no second grant)."""
+        with self._token_lock:
+            if seen is not None and self._token and self._token != seen:
+                return True
+            return self._try_refresh_locked()
+
+    def _try_refresh_locked(self) -> bool:
         entry = self._entry
-        if self._refresh_attempted or not entry or not entry.get("refreshToken") or not entry.get("clientId"):
+        if not entry or not entry.get("refreshToken") or not entry.get("clientId"):
             return False
-        self._refresh_attempted = True
+        if self._refresh_failed_for is not None and self._refresh_failed_for == self._token:
+            return False
+        self._refresh_failed_for = self._token
         try:
             meta_url = _origin(self.server_url) + "/.well-known/oauth-authorization-server"
             req = urllib.request.Request(meta_url, headers={"Accept": "application/json"})
@@ -444,6 +507,9 @@ class SoleonMcpClient:
         if isinstance(expires_in, (int, float)):
             expires_at_ms = int((time.time() + float(expires_in)) * 1000)
         self._token = str(access)
+        self._expires_at_ms = expires_at_ms
+        if tok.get("refresh_token"):
+            entry["refreshToken"] = tok["refresh_token"]
         if entry.get("_source") != "file":
             return True  # Keychain: Claude Code's item, refreshed in memory only
         try:
@@ -472,11 +538,34 @@ class SoleonMcpClient:
             raw = _read_body(resp, ctype)
         return _parse_mcp_body(raw, ctype)
 
+    def list_tools(self) -> List[Dict[str, Any]]:
+        """`tools/list`: the tools the server offers this person, each with its
+        input schema. One refresh on a 401, as `call_tool` does."""
+        token = self._resolve_token()
+        for attempt in range(2):
+            try:
+                rpc = self._post({"jsonrpc": "2.0", "id": self._next_id, "method": "tools/list", "params": {}}, token)
+            except urllib.error.HTTPError as exc:
+                if getattr(exc, "code", 0) == 401 and attempt == 0 and self._try_refresh(seen=token):
+                    token = self._token or token
+                    continue
+                raise TransportError("Soleon MCP HTTP {} on tools/list".format(getattr(exc, "code", 0)))
+            except urllib.error.URLError as exc:
+                raise TransportError("Soleon MCP unreachable: {}".format(getattr(exc, "reason", exc)))
+            finally:
+                self._next_id += 1
+            tools = (rpc.get("result") or {}).get("tools") if isinstance(rpc, dict) else None
+            if not isinstance(tools, list):
+                raise TransportError("Soleon MCP tools/list answered no tool list")
+            return [t for t in tools if isinstance(t, dict)]
+        raise AuthError("Soleon rejected the token (401). " + RECONNECT_INSTRUCTION)
+
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """One `tools/call`; returns the tool's parsed JSON envelope."""
         token = self._resolve_token()
         attempt = 0
         reloaded = False
+        auth_retried = False
         while True:
             rpc_id = self._next_id
             self._next_id += 1
@@ -493,7 +582,7 @@ class SoleonMcpClient:
                 except Exception:
                     pass
                 if code == 401:
-                    if self._try_refresh():
+                    if self._try_refresh(seen=token):
                         token = self._token or token
                         continue
                     if not reloaded and self._reload_from_store():
@@ -508,12 +597,30 @@ class SoleonMcpClient:
                 raise TransportError("Soleon MCP HTTP {} on tools/call {}".format(code, name))
             except urllib.error.URLError as exc:
                 raise TransportError("Soleon MCP unreachable: {}".format(getattr(exc, "reason", exc)))
-            return unwrap_tool_result(rpc)
+            try:
+                return unwrap_tool_result(rpc)
+            except ToolError as exc:
+                # A tool that re-verifies the bearer itself (the admin forwards)
+                # reports an expired token as a tool error with stage "auth",
+                # not as HTTP 401 (2026-11-18: a knowledge-base loop died on
+                # "cognito: Signature has expired" after two hours).
+                if auth_retried or not _is_auth_failure(exc):
+                    raise
+                auth_retried = True
+                if self._reload_from_store() or self._try_refresh(seen=token):
+                    token = self._token or token
+                    continue
+                raise
 
 
 # ---------------------------------------------------------------------------
 # Local-control await helper (spec D14 — no client-side timeout)
 # ---------------------------------------------------------------------------
+
+#: The platform's cap on model answers in one get_agent_tool_result (agent-infra
+#: local_emulation._MODEL_ANSWERS_MAX).
+MODEL_ANSWERS_MAX = 32
+
 
 def await_control(
     client: SoleonMcpClient,
@@ -524,12 +631,41 @@ def await_control(
     interval_s: float = 1.5,
     sleep: Optional[Callable[[float], None]] = None,
     on_wait: Optional[Callable[[Dict[str, Any]], None]] = None,
+    answer_models: Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """Follow a `{state: pending, call_id}` envelope until it is `done` or
     `error`, polling `get_agent_tool_result`. Never gives up — a cold container
-    can take minutes and the platform behaviour is to wait for the tool."""
+    can take minutes and the platform behaviour is to wait for the tool.
+
+    A pending envelope may carry `model_requests`: model calls a code run of
+    this call is waiting on, which the platform never answers with its own
+    model for a local caller. `answer_models` answers them (headless Claude
+    Code, `soleon_local_model.py`) and the answers ride the next poll. Without
+    it each one is answered with an error, so the run fails at once instead
+    of waiting out its timeout."""
     do_sleep = sleep or client._sleep
     while isinstance(envelope, dict) and envelope.get("state") == "pending":
+        requests = envelope.get("model_requests") or []
+        if requests:
+            answers = answer_models(requests) if answer_models else [
+                {"request_id": r.get("request_id"),
+                 "error": "this local caller cannot answer model calls"} for r in requests]
+            # The platform takes at most MODEL_ANSWERS_MAX answers per call; a
+            # batch of code runs (call_agent_tools) can wait on more. Every
+            # chunk goes before the next poll is read, so an answer already
+            # sent is never asked of the local model again.
+            call_id = envelope["call_id"]
+            for i in range(0, max(1, len(answers)), MODEL_ANSWERS_MAX):
+                sent = {"slug": slug, "app_env": app_env, "call_id": call_id,
+                        "model_answers": answers[i:i + MODEL_ANSWERS_MAX]}
+                try:
+                    envelope = client.call_tool("get_agent_tool_result", sent)
+                except TransportError:
+                    # The answers cost local model time: send them once more
+                    # before giving up (an already-stored answer counts as stale).
+                    do_sleep(interval_s)
+                    envelope = client.call_tool("get_agent_tool_result", sent)
+            continue
         if on_wait:
             on_wait(envelope)
         do_sleep(interval_s)

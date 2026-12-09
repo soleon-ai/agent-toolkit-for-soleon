@@ -8,9 +8,13 @@ output of every model call in the turn (`proxy._accumulate_dispatch_tokens`).
 The agent stops using tools once the turn has spent WIND_DOWN_FRACTION of the
 budget (`token_budget.wind_down_needed`, the loop's wind-down and fan-out
 gates) and writes its final answer from what it has. Locally that is a
-PreToolUse hook: once the message is at that point every further tool call is
-refused with the reason, and the model answers — a final answer needs no tool,
-so it is never blocked, exactly like Soleon's tool-free wind-down exemption.
+PreToolUse hook: once the message is at that point the next tool call goes to
+the PERSON as Claude Code's approval prompt (Dan 2026-11-22: a local run spends
+no Soleon tokens, so a person may waive the budget). Approving waives it for
+the rest of the message, helpers included (`agent_posttool` sees the asked
+call run); refusing — or a run with no one to ask — refuses the call with the
+reason, and the model answers. A final answer needs no tool, so it is never
+blocked, exactly like Soleon's tool-free wind-down exemption.
 
 Where the numbers come from (each verified against Claude Code 2.1.x):
   * the agent and each configured subagent run for it — its own transcript, `<session transcript minus .jsonl>/
@@ -26,8 +30,8 @@ Where the numbers come from (each verified against Claude Code 2.1.x):
   * a helper once it finished — `modelUsage` of its result (the `usage` block
     covers only its LAST model call).
 
-The ledger (`<agent dir>/.local-budget.json`) holds one message's state — see
-`Ledger` for what a message covers.
+The ledger (`<agent dir>/.local-budget.json`) holds each live message's state
+— see `Ledger` for what a message covers.
 
 Not mirrored: Soleon can lower the wind-down point for a simple request (its
 per-turn "soft budget" comes from a complexity estimate this run cannot
@@ -45,6 +49,7 @@ import contextlib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional, Tuple
 
@@ -54,6 +59,9 @@ DEFAULT_LIMIT = 500_000
 WIND_DOWN_FRACTION = 0.85
 LEDGER_NAME = ".local-budget.json"
 TURN_FILE_NAME = ".local-turn.json"
+#: soleon_agent_tools_mcp.EXTRACTION_FILE — present while the agent runs a
+#: knowledge-base extraction job (`soleon_kb_local_ingest.py prepare-extractor`).
+EXTRACTION_FILE = ".local-extraction.json"
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +85,26 @@ def message_budget(config: Any) -> int:
     return value or DEFAULT_LIMIT
 
 
+#: Written by soleon_kb_local_ingest.prepare_extractor while the pulled
+#: kb-extractor runs an extraction job (its ``tokenBudget`` is the job's).
+EXTRACTION_FILE = ".local-extraction.json"
+
+
 def budget_of(agent_dir: Path) -> int:
+    """The budget the agent works to now: an extraction job's own budget while
+    it runs one (the platform enforces the source's ``tokenBudgetMax`` on an
+    extraction, never the agent's per-message setting), else its Per Message
+    Token Budget. 0 (no budget) while it runs a job whose budget the person
+    waived (`prepare-extractor --waive-budget`, approved through `waiver_gate`)."""
+    try:
+        job = json.loads((agent_dir / EXTRACTION_FILE).read_text(encoding="utf-8"))
+        if isinstance(job, dict) and job.get("budgetWaived") is True:
+            return 0
+        raw = job.get("tokenBudget") if isinstance(job, dict) else None
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return raw
+    except (OSError, ValueError):
+        pass
     try:
         return message_budget(json.loads((agent_dir / "config.json").read_text(encoding="utf-8")))
     except (OSError, ValueError):
@@ -185,54 +212,151 @@ def stream_call_tokens(event: Any) -> Optional[Tuple[str, int]]:
 JOIN_WINDOW_S = 30.0
 
 
+#: A message nothing has touched for this long is dropped from the ledger.
+KEEP_S = 24 * 3600.0
+#: How long a hook waits for the ledger's lock, or for a file Windows holds
+#: open in another process, before it gives up (the plugin's hook timeout is
+#: longer).
+LOCK_WAIT_S = 5.0
+_RETRY_S = 0.02
+
+
+@contextlib.contextmanager
+def _file_lock(path: str):
+    """An exclusive lock across processes. Every tool call of a run starts its
+    own hook process, and Claude Code runs a turn's parallel calls at once: on
+    Windows an unlocked read-modify-write lost updates and collided in
+    `os.replace` (2026-11-22, `[WinError 32]` on most calls of one extraction
+    job, so the budget went unchecked)."""
+    with open(path, "a+") as fh:
+        if os.name == "nt":
+            import msvcrt
+            deadline = time.monotonic() + LOCK_WAIT_S
+            while True:
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(_RETRY_S)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _retrying(fn):
+    """`fn()`, retried while Windows refuses a file another process holds open
+    (a reader outside the lock while a writer replaces the file)."""
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while True:
+        try:
+            return fn()
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(_RETRY_S)
+
+
+def _fresh(message: str) -> Dict[str, Any]:
+    return {"message": message, "runs": {}, "helpers": {}, "touchedAt": None,
+            "asked": [], "waived": False}
+
+
 class Ledger:
-    """One message's spend, shared by the agents' hooks, the runner and each
+    """Each message's spend, shared by the agents' hooks, the runner and each
     helper's hook — separate processes, so every change is read-modify-write
-    under an exclusive lock.
+    under an exclusive lock (`_file_lock`).
 
-    A MESSAGE is everything between two prompts of the person: the pulled
-    agent's run(s), every configured subagent the conversation runs for it
-    (`<slug>--<id>`, workflows' members included), and every integration
+    A MESSAGE is one run of the pulled agent for one prompt of the person
+    (resumes included), every configured subagent the conversation runs for
+    it (`<slug>--<id>`, workflows' members included), and every integration
     helper any of them starts. Claude Code stamps one `prompt_id` on every
-    tool call of a prompt, subagents' included, so that id is the key.
+    tool call of a prompt, subagents' included; the key is that id plus the
+    agent run's id (`_message_of`).
 
-    State: `{message, runs: {agent_id: transcript}, helpers: {run: tokens},
-    touchedAt}`."""
+    The file holds every live message (`{messages: {key: state}}`), so two runs
+    of one agent at once — an eval suite, a refresh's two extraction jobs —
+    never reset each other. State: `{message, runs: {agent_id: transcript},
+    helpers: {run: tokens}, touchedAt, seenAt, asked, waived}`."""
 
     def __init__(self, agent_dir: Path, now=None):
         self.path = Path(agent_dir) / LEDGER_NAME
-        self._now = now or __import__("time").time
+        self._now = now or time.time
 
-    def _load(self) -> Dict[str, Any]:
+    def _read(self) -> Any:
         try:
-            state = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            state = {}
-        return state if isinstance(state, dict) else {}
+            return json.loads(_retrying(lambda: self.path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return {}
+        except ValueError:
+            return {}
+
+    def _load(self) -> Dict[str, Dict[str, Any]]:
+        """Every message's state, by key. A file of 1.0.34 or earlier held one
+        message's state at its top level; it reads as that one message."""
+        raw = self._read()
+        if not isinstance(raw, dict):
+            return {}
+        messages = raw.get("messages")
+        if isinstance(messages, dict):
+            return {k: v for k, v in messages.items() if isinstance(k, str) and isinstance(v, dict)}
+        if isinstance(raw.get("message"), str):
+            return {raw["message"]: raw}
+        return {}
+
+    def _peek(self) -> Dict[str, Dict[str, Any]]:
+        """`_load` for a reader outside the lock: a ledger it cannot read
+        right now reads as empty."""
+        try:
+            return self._load()
+        except OSError:
+            return {}
+
+    def state(self, message: str) -> Dict[str, Any]:
+        """One message's state (a fresh one when the ledger has none)."""
+        return dict(self._peek().get(message) or _fresh(message))
+
+    def _write(self, messages: Dict[str, Dict[str, Any]]) -> None:
+        tmp = "{}.{}.tmp".format(self.path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"messages": messages}, fh)
+        _retrying(lambda: os.replace(tmp, self.path))
 
     @contextlib.contextmanager
-    def _locked(self, message: str, touch: bool = False):
-        with open(str(self.path) + ".lock", "a+") as lock:
-            try:
-                import fcntl
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            except ImportError:  # Windows: best effort, same-process safety only
-                pass
-            state = self._load()
-            if state.get("message") != message:
-                state = {"message": message, "runs": {}, "helpers": {}, "touchedAt": None}
+    def _locked(self, message: str, touch: bool = False, create: bool = True):
+        with _file_lock(str(self.path) + ".lock"):
+            messages = self._load()
+            state = messages.get(message)
+            if state is None:
+                if not create:  # no such message: nothing to change
+                    yield None
+                    return
+                state = _fresh(message)
+            now = self._now()
             if touch:
-                state["touchedAt"] = self._now()
+                state["touchedAt"] = now
+            state["seenAt"] = now
             yield state
-            tmp = str(self.path) + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(state, fh)
-            os.replace(tmp, self.path)
+            messages[message] = state
+            self._write({k: v for k, v in messages.items()
+                         if k == message or now - _seen(v, now) <= KEEP_S})
 
     def note_run(self, message: str, agent_id: str, transcript: Optional[str]) -> Dict[str, Any]:
         with self._locked(message, touch=True) as state:
-            if transcript:
-                state["runs"][agent_id] = transcript
+            # The run is recorded even without a transcript: `_message_of`
+            # finds the message a run belongs to by its id.
+            state["runs"][agent_id] = transcript or state["runs"].get(agent_id)
             return dict(state)
 
     def note_helper(self, message: str, run: str, tokens: int) -> Dict[str, Any]:
@@ -244,16 +368,99 @@ class Ledger:
         with self._locked(message) as state:
             return dict(state)
 
+    def note_ask(self, message: str, tool_use_id: str) -> None:
+        """The hook asked the person to waive the budget on this tool call."""
+        with self._locked(message) as state:
+            asked = [a for a in (state.get("asked") or []) if isinstance(a, str)]
+            if tool_use_id not in asked:
+                asked.append(tool_use_id)
+            state["asked"] = asked
+
+    def confirm_ask(self, message: str, tool_use_id: str) -> bool:
+        """The asked call RAN, so the person approved it: the budget is waived
+        for the rest of this message. A call the hook never asked about (or one
+        of another message) waives nothing."""
+        with self._locked(message, create=False) as state:
+            if state is None:
+                return False
+            if tool_use_id in (state.get("asked") or []):
+                state["waived"] = True
+            return bool(state.get("waived"))
+
     def message_for_helper(self, fallback: str) -> str:
         """The message a helper starting NOW belongs to: the one a pulled
         agent's tool call just touched, else `fallback` (hooks not installed —
         the helper then only answers to its own spend)."""
-        state = self._load()
-        touched = state.get("touchedAt")
-        if isinstance(state.get("message"), str) and isinstance(touched, (int, float)) \
-                and self._now() - touched <= JOIN_WINDOW_S:
-            return state["message"]
-        return fallback
+        best: Optional[Tuple[str, float]] = None
+        for key, state in self._peek().items():
+            touched = state.get("touchedAt")
+            if isinstance(touched, (int, float)) and self._now() - touched <= JOIN_WINDOW_S \
+                    and (best is None or touched > best[1]):
+                best = (key, touched)
+        return best[0] if best else fallback
+
+    def message_of_run(self, agent_id: str) -> Optional[str]:
+        """The message an agent run already belongs to, if any (the most
+        recently touched one, should several name it)."""
+        best: Optional[Tuple[str, float]] = None
+        for key, state in self._peek().items():
+            if agent_id in (state.get("runs") or {}):
+                touched = state.get("touchedAt")
+                touched = touched if isinstance(touched, (int, float)) else 0.0
+                if best is None or touched > best[1]:
+                    best = (key, touched)
+        return best[0] if best else None
+
+    def latest_with_prefix(self, prefix: str) -> Optional[str]:
+        best: Optional[Tuple[str, float]] = None
+        for key, state in self._peek().items():
+            if key.startswith(prefix):
+                touched = state.get("touchedAt")
+                touched = touched if isinstance(touched, (int, float)) else 0.0
+                if best is None or touched > best[1]:
+                    best = (key, touched)
+        return best[0] if best else None
+
+
+def _seen(state: Dict[str, Any], default: float) -> float:
+    for key in ("seenAt", "touchedAt"):
+        value = state.get(key)
+        if isinstance(value, (int, float)):
+            return float(value)
+    return default
+
+
+def approved_in_transcripts(paths: Iterable[Optional[str]], asked: Iterable[str]) -> Optional[str]:
+    """The first asked call whose result a transcript holds as a SUCCESS, else
+    None. A call the person refused comes back `is_error: true` with the
+    refusal; one they approved ran and has its real result. A tool that failed
+    after an approval also reads as an error, so it waives nothing and the next
+    call asks again (never the other way round).
+
+    This is the approval's second witness, beside the PostToolUse hook: Claude
+    Code reads a plugin's hook LIST only when a conversation starts, so a
+    conversation that began before the hook was added never runs it."""
+    wanted = {a for a in asked if isinstance(a, str) and a}
+    if not wanted:
+        return None
+    for path in paths:
+        if not path or not os.path.isfile(path):
+            continue
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if '"tool_result"' not in line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                msg = rec.get("message") if isinstance(rec, dict) else None
+                content = msg.get("content") if isinstance(msg, dict) else None
+                for block in content if isinstance(content, list) else []:
+                    if isinstance(block, dict) and block.get("type") == "tool_result" \
+                            and block.get("tool_use_id") in wanted and block.get("is_error") is not True:
+                        return block["tool_use_id"]
+    return None
 
 
 def spent(state: Dict[str, Any]) -> int:
@@ -261,22 +468,69 @@ def spent(state: Dict[str, Any]) -> int:
     return runs + sum(int(v) for v in (state.get("helpers") or {}).values())
 
 
-def refusal(used: int, budget: int, *, who: str) -> str:
-    return (
+def refusal(used: int, budget: int, *, who: str, helper: bool = False) -> str:
+    text = (
         "per-message token budget exhausted: used={used} budget={budget} — this message has used "
         "{used:,} of its {budget:,}-token Per Message Token Budget (the agent, its subagents and every "
         "helper share it), and Soleon stops tool use at {pct}% of it. Do not call any more tools: {who} "
         "must answer now from what it has already gathered, and say plainly what it could not get to."
     ).format(used=used, budget=budget, pct=int(WIND_DOWN_FRACTION * 100), who=who)
+    if helper:
+        # A helper runs headless and cannot ask the person; the agent's next
+        # tool call does, and an approval lets the agent hand the rest out again.
+        text += (" Say that the local token budget stopped you and list what is left: the person can "
+                 "waive the budget when the agent's next tool call asks, and the agent can then hand "
+                 "the rest out again.")
+    return text
 
 
-def _deny(reason: str) -> None:
+def waiver_request(used: int, budget: int, *, extraction: bool, who: str) -> str:
+    """The reason on the person's approval prompt. In a run nobody can answer
+    (`claude -p`) Claude Code denies the call and the model reads this text
+    instead, so it also says what to do when refused."""
+    what, scope = (("extraction job's token budget", "extraction job") if extraction
+                   else ("Per Message Token Budget", "message"))
+    return (
+        "Soleon token budget: this {scope} has used {used:,} of its {budget:,}-token {what} "
+        "(used={used} budget={budget}; the agent, its subagents and every helper share it), and "
+        "Soleon stops tool use at {pct}% of it. This run is local, so you may waive the budget: "
+        "approve this call and the budget is off for the rest of this {scope}, and any task a helper "
+        "left unfinished because of the budget can be handed out again. If this call is "
+        "refused, do not call any more tools: {who} must answer now from what it has already "
+        "gathered, and say plainly what it could not get to."
+    ).format(used=used, budget=budget, what=what, scope=scope,
+             pct=int(WIND_DOWN_FRACTION * 100), who=who)
+
+
+def _decide(decision: str, reason: str) -> None:
     sys.stdout.write(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
-        "permissionDecision": "deny",
+        "permissionDecision": decision,
         "permissionDecisionReason": reason,
     }}) + "\n")
     sys.stdout.flush()
+
+
+def _deny(reason: str) -> None:
+    _decide("deny", reason)
+
+
+def _ask(reason: str) -> None:
+    """Claude Code's own approval prompt: only the person can answer it. Tested
+    on Claude Code 2.1.328 (2026-11-22): a hook's "ask" is never approved by
+    bypassPermissions, an allow rule or --allowedTools, and a `-p` run with no
+    one to answer denies it."""
+    _decide("ask", reason)
+
+
+#: Tools an extraction job saves its work with: never held back by the budget,
+#: or a refused waiver would leave the job with nothing saved.
+EXTRACTION_SAVE_TOOLS = ("emit_document",)
+
+
+def _is_save_tool(tool_name: Any) -> bool:
+    name = tool_name if isinstance(tool_name, str) else ""
+    return any(name == t or name.endswith("__" + t) for t in EXTRACTION_SAVE_TOOLS)
 
 
 # ---------------------------------------------------------------------------
@@ -297,13 +551,35 @@ def _pulled_agent_of(hook: Dict[str, Any]) -> Optional[Tuple[Path, bool]]:
     return candidate, bool(sep)
 
 
-def _message_of(hook: Dict[str, Any], agent_dir: Path, agent_id: str) -> str:
-    """The person's prompt this run serves. Claude Code stamps `prompt_id`
-    on every tool call; without it (an older build), the agent run's own turn
-    — its configured subagents then cannot be joined."""
+def _message_of(hook: Dict[str, Any], agent_dir: Path, agent_id: str, is_subagent: bool = False) -> str:
+    """The message this run belongs to. Claude Code stamps `prompt_id` on
+    every tool call; without it (an older build), the agent run's own turn —
+    its configured subagents then cannot be joined.
+
+    Each run of the agent ITSELF is its own message (`prompt:<id>:<run>`), as
+    each message to it is on Soleon: several runs for one prompt — an eval
+    suite — do not share one allowance (2026-11-17: four evals run for one
+    prompt were each refused after ~98k tokens, together past the 85% mark).
+    A resumed run keeps its agent id, so it stays in its message. A configured
+    subagent (`<slug>--<id>`) is run by the conversation FOR the agent, so it
+    joins the agent run of the same prompt the ledger holds.
+
+    A run stays in the message it started in. Claude Code stamps a call with
+    the conversation's CURRENT prompt id, so a run that outlives its prompt —
+    one in the background while the person writes again, or one whose
+    approval prompt was answered later — would otherwise start a new message
+    at zero and lose its approval (2026-11-22: an extraction job's approved
+    call came back under a new prompt id; the waiver was never recorded)."""
     prompt_id = hook.get("prompt_id")
     if isinstance(prompt_id, str) and prompt_id:
-        return "prompt:" + prompt_id
+        ledger = Ledger(agent_dir)
+        known = ledger.message_of_run(agent_id)
+        if known:
+            return known
+        prompt = "prompt:" + prompt_id
+        if not is_subagent:
+            return prompt + ":" + agent_id
+        return ledger.latest_with_prefix(prompt + ":") or prompt
     try:
         data = json.loads((agent_dir / TURN_FILE_NAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -313,10 +589,128 @@ def _message_of(hook: Dict[str, Any], agent_dir: Path, agent_id: str) -> str:
     return "agent:" + agent_id
 
 
+#: A command carrying either of these waives a local extraction job's budget:
+#: `soleon_kb_local_ingest.py prepare-extractor --waive-budget`, or the daily
+#: refresh task installed with `soleon_kb_refresh.py install --waive-budget`
+#: (which hands the waiver to its headless runs through WAIVER_ENV).
+WAIVER_FLAG = "--waive-budget"
+WAIVER_ENV = "SOLEON_KB_BUDGET_WAIVED"
+
+
+def _command_of(hook: Dict[str, Any]) -> str:
+    tool_input = hook.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    return command if isinstance(command, str) else ""
+
+
+def waiver_gate(hook: Dict[str, Any]) -> bool:
+    """The person's approval of a budget waiver, asked BEFORE the job starts
+    (Dan 2026-11-22: waive the budget locally with human approval). Asked at
+    85% instead, it never reached him: an extraction's helpers spend the budget
+    and cannot ask, and the agent, told the budget is spent, writes instead of
+    reading on (two refreshes that day each ended short with no prompt shown).
+
+    A shell command of the main conversation that carries the waiver goes to
+    Claude Code's approval prompt, which nothing but the person answers (bypass
+    mode, allow rules and --allowedTools do not; `claude -p` denies it). True
+    when this hook decided."""
+    if hook.get("agent_id") or hook.get("tool_name") not in ("Bash", "PowerShell"):
+        return False
+    command = _command_of(hook)
+    if WAIVER_FLAG not in command and WAIVER_ENV not in command:
+        return False
+    daily = "soleon_kb_refresh" in command and "install" in command
+    if not daily and "prepare-extractor" not in command and not (
+            "soleon_kb_refresh" in command and " run" in command):
+        return False  # merely mentions the flag (a search, a log read): not a waiver
+    reason = (
+        "Soleon token budget: this command waives the token budget of {what}. Approve it and the "
+        "kb-extractor and every helper it starts run with no token limit ({where}); the run spends "
+        "this machine's Claude Code usage, not Soleon tokens. Refuse it and run the command again "
+        "without {flag}: the job keeps its budget."
+    ).format(what=("every daily refresh this task runs" if daily else "this knowledge-base extraction job"),
+             where=("every day, until the task is reinstalled without it" if daily else "for this job only"),
+             flag=WAIVER_FLAG)
+    if hook.get("permission_mode") == "dontAsk":
+        _deny("A budget waiver needs a person's approval, and this session cannot ask: run the "
+              "command without " + WAIVER_FLAG + ".")
+    else:
+        # The command checks this before it waives anything: without it the
+        # prompt was never shown (a conversation that started before this hook
+        # existed runs the old hook list), and the waiver is refused.
+        write_waiver_ask(command)
+        _ask(reason)
+    return True
+
+
+#: Written by `waiver_gate` when it asks the person; consumed by the command
+#: it asked about (`take_waiver_ask`). A command runs only once approved.
+WAIVER_ASK_FILE = Path.home() / ".claude" / "soleon" / "budget-waiver-ask.json"
+#: A prompt can wait hours for its answer (2026-11-22: one was answered 2 h later).
+WAIVER_ASK_TTL_S = 12 * 3600.0
+
+
+def write_waiver_ask(command: str, path: Optional[Path] = None) -> None:
+    path = path or WAIVER_ASK_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _file_lock(str(path) + ".lock"):
+        now = time.time()
+        asks = [a for a in _read_asks(path) if now - a["at"] <= WAIVER_ASK_TTL_S]
+        asks.append({"at": now, "command": command})
+        tmp = "{}.{}.tmp".format(path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(asks, fh)
+        _retrying(lambda: os.replace(tmp, path))
+
+
+def _read_asks(path: Path) -> list:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [a for a in data if isinstance(a, dict) and isinstance(a.get("at"), (int, float))] \
+        if isinstance(data, list) else []
+
+
+def standing_waiver(kb: str, root: Optional[Path] = None) -> Path:
+    """The record of a daily refresh task installed with --waive-budget
+    (soleon_kb_refresh.STATE_DIR): its headless runs waive only while it exists."""
+    # Not *.json: soleon_kb_refresh.last_runs reads every .json there as a run.
+    return (root or (Path.home() / ".claude" / "soleon" / "kb-refresh")) / "{}.budget-waiver".format(kb)
+
+
+def take_waiver_ask(what: str, path: Optional[Path] = None, now: Optional[float] = None,
+                    naming: Iterable[str] = ()) -> bool:
+    """True, once, when the approval prompt was shown for a command naming
+    `what` (`prepare-extractor`, `install`) with the waiver; the record is
+    consumed. False when no prompt was shown: the caller must not waive."""
+    path = path or WAIVER_ASK_FILE
+    now = time.time() if now is None else now
+    with _file_lock(str(path) + ".lock") if path.parent.is_dir() else contextlib.nullcontext():
+        asks = _read_asks(path)
+        for i in range(len(asks) - 1, -1, -1):
+            a = asks[i]
+            command = a.get("command") or ""
+            # `naming`: the job / knowledge base this command acts on — a prompt
+            # shown for another one (a refused one left behind) approves nothing here.
+            if now - a["at"] <= WAIVER_ASK_TTL_S and what in command and WAIVER_FLAG in command \
+                    and all(n and n in command for n in naming):
+                del asks[i]
+                tmp = "{}.{}.tmp".format(path, os.getpid())
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(asks, fh)
+                _retrying(lambda: os.replace(tmp, path))
+                return True
+    return False
+
+
 def agent_pretool(hook: Dict[str, Any]) -> int:
-    """PreToolUse for the whole session: acts only inside a run of a pulled
-    agent or one of its configured subagents (every other agent, and the main
-    conversation, pass)."""
+    """PreToolUse for the whole session: the budget-waiver gate for the main
+    conversation's commands (`waiver_gate`), else acts only inside a run of a
+    pulled agent or one of its configured subagents (every other agent, and the
+    main conversation, pass)."""
+    if waiver_gate(hook):
+        return 0
     agent_id = hook.get("agent_id")
     found = _pulled_agent_of(hook) if agent_id else None
     if found is None:
@@ -325,23 +719,78 @@ def agent_pretool(hook: Dict[str, Any]) -> int:
     budget = budget_of(agent_dir)
     if budget <= 0:
         return 0
+    # A knowledge-base extraction job works to the job's own budget
+    # (`budget_of`), shared by the agent and every helper it starts, as on
+    # Soleon. Its save tool always passes: holding it back saves nothing.
+    extraction = (agent_dir / EXTRACTION_FILE).exists()
+    ledger = Ledger(agent_dir)
+    message = _message_of(hook, agent_dir, str(agent_id), is_subagent)
     transcript = subagent_transcript(hook.get("transcript_path"), str(agent_id))
-    state = Ledger(agent_dir).note_run(_message_of(hook, agent_dir, str(agent_id)), str(agent_id), transcript)
+    state = ledger.note_run(message, str(agent_id), transcript)
+    if state.get("waived") or (extraction and _is_save_tool(hook.get("tool_name"))):
+        return 0
+    approved = approved_in_transcripts((state.get("runs") or {}).values(), state.get("asked") or [])
+    if approved and ledger.confirm_ask(message, approved):
+        return 0
     used = spent(state)
-    if used >= wind_down_at(budget):
-        _deny(refusal(used, budget, who="this subagent" if is_subagent else "the agent"))
+    if used < wind_down_at(budget):
+        return 0
+    who = "this subagent" if is_subagent else "the agent"
+    tool_use_id = hook.get("tool_use_id")
+    if isinstance(tool_use_id, str) and tool_use_id and hook.get("permission_mode") != "dontAsk":
+        # The person decides: approving waives the budget for the rest of the
+        # message (`agent_posttool` sees the call run). dontAsk would deny
+        # an ask without showing the reason, so it gets the plain refusal.
+        ledger.note_ask(message, tool_use_id)
+        _ask(waiver_request(used, budget, extraction=extraction, who=who))
+    else:
+        _deny(refusal(used, budget, who=who))
+    return 0
+
+
+def agent_posttool(hook: Dict[str, Any]) -> int:
+    """PostToolUse for the whole session: a call the budget hook asked about
+    ran, so the person approved it, and the budget is waived for the rest of
+    that message (its helpers included)."""
+    agent_id = hook.get("agent_id")
+    tool_use_id = hook.get("tool_use_id")
+    found = _pulled_agent_of(hook) if agent_id else None
+    if found is None or not isinstance(tool_use_id, str) or not tool_use_id:
+        return 0
+    agent_dir, is_subagent = found
+    ledger = Ledger(agent_dir)
+    message = _message_of(hook, agent_dir, str(agent_id), is_subagent)
+    if ledger.confirm_ask(message, tool_use_id):
+        sys.stdout.write(json.dumps({
+            "systemMessage": "Soleon: you approved going past the local token budget, so it is off for "
+                             "the rest of this run.",
+            # The model's copy: without it the agent still believes the budget
+            # is spent and stops researching (2026-11-22).
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": "The person approved going past the local token budget: it is off "
+                                     "for the rest of this run, for you and every helper. Carry on with "
+                                     "the work, and hand out again any task a helper left unfinished "
+                                     "because of the budget.",
+            },
+        }) + "\n")
     return 0
 
 
 def helper_pretool(hook: Dict[str, Any], agent_dir: Path, message: str, run: str) -> int:
     """PreToolUse inside a helper the runner started: the message's ledger —
-    which the runner keeps current with this helper's calls — decides."""
+    which the runner keeps current with this helper's calls — decides. A
+    helper runs headless, so it cannot ask; it follows a waiver the person
+    gave on the agent's own call."""
     budget = budget_of(agent_dir)
     if budget <= 0:
         return 0
-    used = spent(Ledger(agent_dir).read(message))
+    state = Ledger(agent_dir).read(message)
+    if state.get("waived"):
+        return 0
+    used = spent(state)
     if used >= wind_down_at(budget):
-        _deny(refusal(used, budget, who="this helper"))
+        _deny(refusal(used, budget, who="this helper", helper=True))
     return 0
 
 
@@ -368,7 +817,7 @@ def _read_hook(stream=None) -> Dict[str, Any]:
 
 def main(argv: Optional[Iterable[str]] = None, stream=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("mode", choices=("agent-pretool", "helper-pretool"))
+    ap.add_argument("mode", choices=("agent-pretool", "agent-posttool", "helper-pretool"))
     ap.add_argument("--agent-dir")
     ap.add_argument("--message")
     ap.add_argument("--run")
@@ -377,6 +826,8 @@ def main(argv: Optional[Iterable[str]] = None, stream=None) -> int:
     try:
         if args.mode == "agent-pretool":
             return agent_pretool(hook)
+        if args.mode == "agent-posttool":
+            return agent_posttool(hook)
         if not (args.agent_dir and args.message and args.run):
             sys.stderr.write("helper-pretool needs --agent-dir, --message and --run\n")
             return 0

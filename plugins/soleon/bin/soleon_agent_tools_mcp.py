@@ -37,16 +37,22 @@ import datetime
 import faulthandler
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import soleon_background  # noqa: E402
 import soleon_message_budget as message_budget  # noqa: E402
+import soleon_parallel  # noqa: E402
+import soleon_platform_offer as offer  # noqa: E402
+from soleon_local_model import LocalModelAnswerer  # noqa: E402
 from soleon_mcp_client import (  # noqa: E402
     AuthError,
     MissingTokenError,
@@ -59,7 +65,7 @@ from soleon_mcp_client import (  # noqa: E402
 )
 
 PROTOCOL_VERSION = "2025-03-26"
-SERVER_INFO = {"name": "soleon-agent-tools", "version": "0.4.15"}
+SERVER_INFO = {"name": "soleon-agent-tools", "version": "0.4.16"}
 APPROVAL_NOTE = "Requires human approval: ask the person first, then call with approved=true."
 
 
@@ -92,6 +98,12 @@ HELPER_PAGING_NOTE = (
     "note naming an id and an offset. That result is incomplete: call read_result_page with that id and "
     "offset, and repeat until the note says \"End of result\", before you answer. These follow-up reads "
     "are expected even though they span turns.")
+#: The platform's own reader of a result too large to show (shared/mcp_server.py
+#: `read_tool_result`). Where the agent holds it, a long local result is cut and
+#: read back exactly the platform's way, in pages capped at RESULT_PAGE_CHARS.
+PLATFORM_RESULT_READER = "read_tool_result"
+#: The platform shows a cut result's last characters too (mcp_server._OFFLOAD_TAIL_CHARS).
+RESULT_TAIL_CHARS = 2_000
 READ_RESULT_PAGE_TOOL = {
     "name": "read_result_page",
     "description": ("Read the next part of a tool result that was too long to return at once. Pass the id "
@@ -103,22 +115,14 @@ READ_RESULT_PAGE_TOOL = {
 }
 
 #: A parameter whose schema default is an email address names the account the
-#: PLATFORM connection is authorized for — the platform filled that default in
-#: from the stored credential. A LOCAL model has an unrelated address in front
-#: of it (Claude Code tells every session "the user's email address is …",
-#: which is the local login, not the connected account), and substituting it
-#: fails silently: the upstream server looks the address up in its credential
-#: store, finds nothing, and answers with a fresh OAuth consent link instead
-#: of doing the work. Receipt: fund-raising-agent, 2026-09-21 — the agent
-#: called ``create_spreadsheet`` with ``user_google_email`` set to the local
-#: login while the connection held ``dan@oppizi.com``; the person was handed a
-#: localhost OAuth URL for a connection that was never broken, and read it as
-#: the approval flow misfiring.
-IDENTITY_DEFAULT_NOTE = (
-    "This default is the account the platform connection is authorized for. "
-    "Leave the parameter out and let the default stand, unless the person names "
-    "a different account themselves — never substitute your local login."
-)
+#: PLATFORM connection is authorized for (the platform filled that default in
+#: from the stored credential). A call that passes another address fails
+#: quietly: the upstream finds no credential for it and answers with a fresh
+#: OAuth consent link. Receipt: fund-raising-agent, 2026-09-21 — the local
+#: agent passed the local Claude Code login while the connection held
+#: ``dan@oppizi.com``, and the person read the link as a broken connection. The
+#: published schema stays the platform's own; only a FAILED call that overrode
+#: such a default gets the likely cause named (``identity_mismatch_hint``).
 
 
 #: An upstream MCP tool that answers ``isError`` does NOT reach us as an error
@@ -184,18 +188,6 @@ def _identity_defaults(schema: Any) -> Dict[str, str]:
     }
 
 
-def _annotate_identity_defaults(schema: Dict[str, Any]) -> None:
-    """Say, at the point the model reads the parameter, that the default is
-    the connected account. In place, on the already-copied schema."""
-    props = schema.get("properties")
-    if not isinstance(props, dict):
-        return
-    for key in _identity_defaults(schema):
-        spec = props[key]
-        existing = str(spec.get("description") or "").rstrip()
-        spec["description"] = (existing + " " if existing else "") + IDENTITY_DEFAULT_NOTE
-
-
 def identity_mismatch_hint(schema: Any, args: Dict[str, Any]) -> Optional[str]:
     """The call supplied an address for a parameter that already defaults to
     the connected account, and it is a DIFFERENT address.
@@ -219,8 +211,10 @@ def identity_mismatch_hint(schema: Any, args: Dict[str, Any]) -> Optional[str]:
 
 
 def published_tools(tools: List[Dict[str, Any]], include_members: bool = False) -> List[Dict[str, Any]]:
-    """Every `kind == external` tool, own name + own schema; approval-gated ones
-    gain the optional `approved` boolean and the approval note.
+    """Every `kind == external` tool, own name, own description and its schema
+    as the platform loop hands it to its model (`offer.model_schema`);
+    approval-gated ones gain the optional `approved` boolean and the approval
+    note (the person's yes reaches the platform only through that argument).
 
     `include_members`: also publish `kind == pair_member` tools — an
     integration's individual tools behind a subagent-mode wrapper. Only a local
@@ -235,9 +229,9 @@ def published_tools(tools: List[Dict[str, Any]], include_members: bool = False) 
         schema = t.get("inputSchema")
         if not isinstance(schema, dict):
             schema = {"type": "object", "properties": {}}
-        schema = json.loads(json.dumps(schema))  # deep copy, JSON-clean
-        _annotate_identity_defaults(schema)
-        description = str(t.get("description") or "")
+        schema = offer.model_schema(json.loads(json.dumps(schema)))  # deep copy, JSON-clean
+        # An MCP tool with no description is described by its name (mcp.py MCPToolWrapper).
+        description = str(t.get("description") or t["name"])
         if t.get("approval"):
             props = schema.setdefault("properties", {})
             if not isinstance(props, dict):
@@ -253,12 +247,18 @@ def published_tools(tools: List[Dict[str, Any]], include_members: bool = False) 
 
 
 def published_name(entry: Dict[str, Any]) -> str:
-    """The MCP name a tool is published under. A worker's tool arrives from
-    the platform qualified by its wrapper (`mcp_gmail_read::search_emails`) —
-    unambiguous across integrations, but `:` is not legal in an MCP tool name —
-    so it is published as the name the platform worker's model calls it by."""
+    """The MCP name a tool is published under: the name the platform's model
+    calls it by. A worker's tool arrives from the platform qualified by its
+    wrapper (`mcp_gmail_read::search_emails`) — unambiguous across
+    integrations, but `:` is not legal in an MCP tool name — so it is published
+    as the name the platform worker's model calls it by; any other tool under
+    its ``modelName`` (the loop renames a tool for Bedrock:
+    `mcp_google-sheets_…` is `mcp_google_sheets_…` to the model), else its
+    registered name. Calls go to the platform under the registered name."""
     if entry.get("kind") == "pair_member" and entry.get("displayName"):
         return str(entry["displayName"])
+    if entry.get("kind", "external") == "external" and isinstance(entry.get("modelName"), str) and entry["modelName"]:
+        return entry["modelName"]
     return str(entry["name"])
 
 
@@ -323,6 +323,9 @@ class ConversationTracker:
         self.idle_s = idle_s
         self._now = now or __import__("time").time
         self._id: Optional[str] = None
+        #: A step's calls run together, in this process and in the agent's other
+        #: server: only one of them settles the id (see `current`).
+        self._lock = threading.Lock()
 
     def _load(self) -> Optional[Dict[str, Any]]:
         if not self.path or not os.path.isfile(self.path):
@@ -335,29 +338,104 @@ class ConversationTracker:
         return data if isinstance(data, dict) else None
 
     def current(self) -> str:
-        """The id to send with the NEXT call (touching the last-call time)."""
-        now = self._now()
-        data = self._load() or {}
-        cid = data.get("conversation") if isinstance(data.get("conversation"), str) else None
-        last = data.get("lastCallAt") if isinstance(data.get("lastCallAt"), (int, float)) else None
+        """The id to send with the NEXT call (touching the last-call time).
+        The first calls of a conversation run together, in this process and in
+        the agent's other server (soleon_parallel.py), so the id is settled
+        under a lock held across both processes (`_file_lock`): the first to
+        take it mints the id and saves it, the others read that id. Two ids
+        would split one local conversation into two platform sessions, and a
+        file the sandbox writes in one would not be the file read_file opens
+        in the other."""
         if self._id is None:
-            if cid and last is not None and (now - last) < self.idle_s:
-                self._id = cid
-                _log("continuing conversation {} ({:.0f}s since its last call)".format(cid, now - last))
-            else:
-                self._id = __import__("uuid").uuid4().hex[:24]
-                _log("new conversation {} → a new platform session".format(self._id))
-        self._save({"conversation": self._id, "lastCallAt": now})
+            with self._lock, _file_lock((self.path + ".lock") if self.path else None):
+                if self._id is None:
+                    now = self._now()
+                    data = self._load() or {}
+                    cid = data.get("conversation") if isinstance(data.get("conversation"), str) else None
+                    last = data.get("lastCallAt") if isinstance(data.get("lastCallAt"), (int, float)) else None
+                    if cid and last is not None and (now - last) < self.idle_s:
+                        self._id = cid
+                        _log("continuing conversation {} ({:.0f}s since its last call)".format(cid, now - last))
+                    else:
+                        self._id = __import__("uuid").uuid4().hex[:24]
+                        _log("new conversation {} → a new platform session".format(self._id))
+                    self._save({"conversation": self._id, "lastCallAt": now})
+                    return self._id
+        self._save({"conversation": self._id, "lastCallAt": self._now()})
         return self._id
 
     def _save(self, data: Dict[str, Any]) -> None:
         if not self.path:
             return
         try:
-            with open(self.path, "w", encoding="utf-8") as fh:
-                json.dump(data, fh)
+            _write_json_atomic(self.path, data)
         except OSError as exc:
             _log("could not persist the conversation id: {}".format(exc))
+
+
+class _file_lock:
+    """A lock shared by the agent's processes: a lock file created exclusively,
+    held for milliseconds. One left behind by a killed process is taken over
+    after `stale_s`. `None` path: no lock."""
+
+    def __init__(self, path: Optional[str], timeout_s: float = 5.0, stale_s: float = 10.0):
+        self.path, self.timeout_s, self.stale_s = path, timeout_s, stale_s
+        self._held = False
+
+    def __enter__(self):
+        if not self.path:
+            return self
+        deadline = time.time() + self.timeout_s
+        while True:
+            try:
+                os.close(os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                self._held = True
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - os.path.getmtime(self.path) > self.stale_s:
+                        os.remove(self.path)
+                        continue
+                except OSError:
+                    continue
+                if time.time() > deadline:
+                    _log("could not take {} in {:.0f}s; going on without it".format(self.path, self.timeout_s))
+                    return self
+                time.sleep(0.01)
+            except OSError as exc:
+                _log("no lock file {} ({}); going on without it".format(self.path, exc))
+                return self
+
+    def __exit__(self, *exc):
+        if self._held:
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+            self._held = False
+        return False
+
+
+def _write_json_atomic(path: str, data: Dict[str, Any]) -> None:
+    """A whole file or the old one, never half of one: the agent's other server
+    (and its other calls, now that a step's calls run together) read it too."""
+    tmp = "{}.{}.{}.tmp".format(path, os.getpid(), threading.get_ident())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    # Windows refuses to replace a file another process has open ("Access is
+    # denied"): the other server's read takes milliseconds, so try again briefly.
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 19:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+            time.sleep(0.005 * (attempt + 1))
 
 
 #: A hook-written turn file older than this (relative to the server's own
@@ -394,6 +472,8 @@ class TurnTracker:
         #: minutes into the agent's run, when the hook file already reads as
         #: stale, and minting its own id would split the message in two.
         self._id: Optional[str] = fixed or None
+        #: A step's first calls run together: only one of them settles the id.
+        self._lock = threading.Lock()
 
     def _load(self) -> Optional[Dict[str, Any]]:
         if not self.path or not os.path.isfile(self.path):
@@ -408,6 +488,10 @@ class TurnTracker:
     def current(self) -> str:
         if self._id is not None:
             return self._id
+        with self._lock:
+            return self._id if self._id is not None else self._settle()
+
+    def _settle(self) -> str:
         data = self._load() or {}
         turn = data.get("turn") if isinstance(data.get("turn"), str) else None
         started = data.get("startedAt") if isinstance(data.get("startedAt"), (int, float)) else None
@@ -424,8 +508,7 @@ class TurnTracker:
         if not self.path:
             return
         try:
-            with open(self.path, "w", encoding="utf-8") as fh:
-                json.dump(data, fh)
+            _write_json_atomic(self.path, data)
         except OSError as exc:
             _log("could not persist the turn id: {}".format(exc))
 
@@ -480,6 +563,30 @@ UTF8_PIPES = {"encoding": "utf-8", "errors": "replace"}
 #: the platform serves up to 128k chars per result (~85k tokens at dense HTML's ~1.5 chars/token), so a long
 #: meeting note in Drive could never reach the helper (2026-11-04). Helpers get a cap that fits a full result.
 HELPER_MCP_OUTPUT_TOKENS = 100_000
+
+
+#: A system prompt longer than this goes to the CLI in a file. Windows refuses a
+#: command line over 32,767 characters ("[WinError 206] The filename or
+#: extension is too long"), and one helper's prompt alone can pass that: the
+#: code helper's is about 90,000, so every local code run failed on Windows
+#: (oppizi-data, 2026-11-19).
+SYSTEM_PROMPT_ARG_MAX = 8_000
+
+
+def system_prompt_as_file(cmd: List[str]) -> Tuple[List[str], Optional[str]]:
+    """`(cmd, path)`: `cmd` with a long `--system-prompt` text moved into a
+    temporary file the CLI reads (`--system-prompt-file`), and that file's
+    path for the caller to delete; `(cmd, None)` when the prompt is short."""
+    if "--system-prompt" not in cmd:
+        return cmd, None
+    at = cmd.index("--system-prompt")
+    if at + 1 >= len(cmd) or len(cmd[at + 1]) <= SYSTEM_PROMPT_ARG_MAX:
+        return cmd, None
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="soleon-helper-prompt-", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(cmd[at + 1])
+    return cmd[:at] + ["--system-prompt-file", path] + cmd[at + 2:], path
 
 
 def _helper_env() -> Dict[str, str]:
@@ -613,19 +720,42 @@ class LocalWorkerRunner:
             # The tool name leads the id, so the ledger says which helper spent what.
             run_id = "{}-{}".format(name or "helper", __import__("uuid").uuid4().hex[:12])
             budget_run = (self._budget_message(turn, run_id), run_id)
-        cmd = build(budget_run)
-        if budget_run:
-            proc = self._stream(cmd, *budget_run)
-        else:
-            try:
-                proc = self._run(cmd, capture_output=True, text=True, timeout=self.timeout_s,
-                                 stdin=subprocess.DEVNULL, env=_helper_env(), **UTF8_PIPES)
-            except subprocess.TimeoutExpired:
-                proc = None
+        cmd, prompt_file = system_prompt_as_file(build(budget_run))
+        try:
+            if budget_run:
+                proc = self._stream(cmd, *budget_run)
+            elif soleon_background.in_call():
+                proc = self._run_stoppable(cmd)
+            else:
+                try:
+                    proc = self._run(cmd, capture_output=True, text=True, timeout=self.timeout_s,
+                                     stdin=subprocess.DEVNULL, env=_helper_env(), **UTF8_PIPES)
+                except subprocess.TimeoutExpired:
+                    proc = None
+        finally:
+            if prompt_file:
+                try:
+                    os.remove(prompt_file)
+                except OSError:
+                    _log("could not delete the helper prompt file {}".format(prompt_file))
         if proc is None:
             return _text_result("{}'s local helper was still running after {} s and was stopped; carry on "
                                 "without its answer.".format(name, int(self.timeout_s)), True)
         return self._render(name, proc)
+
+    def _run_stoppable(self, cmd: List[str]) -> Any:
+        """``subprocess.run`` for a run inside a background call: the process
+        is tracked, so stopping the call ends it (soleon_background.track)."""
+        proc = self._popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                           stdin=subprocess.DEVNULL, env=_helper_env(), **UTF8_PIPES)
+        soleon_background.track(proc)
+        try:
+            out, err = proc.communicate(timeout=self.timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            return None
+        return _Finished(stdout=out or "", stderr=err or "", returncode=proc.returncode)
 
     def _stream(self, cmd: List[str], message: str, run_id: str) -> Any:
         """Run a budgeted helper, booking each model call in the message's
@@ -641,6 +771,7 @@ class LocalWorkerRunner:
         err: List[str] = []
         proc = self._popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                            stdin=subprocess.DEVNULL, env=_helper_env(), **UTF8_PIPES)
+        soleon_background.track(proc)
         log = None
         if self.stream_log_dir:
             os.makedirs(self.stream_log_dir, exist_ok=True)
@@ -782,7 +913,7 @@ class LocalDelegateRunner(LocalWorkerRunner):
         else:
             servers["soleon-workspace"] = {"type": "stdio", "command": sys.executable, "args": [
                 os.path.join(here, "soleon_workspace_mcp.py"), os.path.join(self.agent_dir, "workspace"),
-                "--readable", self.agent_dir, "--slug", self.slug, "--server-url", self.server_url,
+                "--config-dir", self.agent_dir, "--slug", self.slug, "--server-url", self.server_url,
                 "--app-env", self.app_env] + (["--turn", turn] if turn else [])}
             if spec.get("external"):
                 tools_args += ["--only", ",".join(spec["external"])]
@@ -805,15 +936,17 @@ class LocalDelegateRunner(LocalWorkerRunner):
 
     def run_delegate(self, delegate_id: str, task: str, *, turn: Optional[str] = None) -> Dict[str, Any]:
         spec = self.delegates[delegate_id]
-        label = "{} ({})".format(delegate_id, spec.get("name") or delegate_id)
+        # The model knows it by its tool name only; the record id stays internal, as on the platform.
+        shown = delegate_tool_name(self.delegates, delegate_id)
+        label = "{} ({})".format(shown, spec.get("name") or shown)
         if not task.strip():
-            return _text_result("{} needs a `task`: say what it should do.".format(delegate_id), True)
+            return _text_result("{} needs a `task`: say what it should do.".format(shown), True)
         if not self.binary:
             self.binary = claude_binary()
         if not self.binary:
             return _text_result(
                 "{} runs locally with Claude Code, and no Claude Code binary was found "
-                "(CLAUDE_CODE_EXECPATH is unset and `claude` is not on PATH).".format(delegate_id), True)
+                "(CLAUDE_CODE_EXECPATH is unset and `claude` is not on PATH).".format(shown), True)
         _log("{} → running the {} locally".format(label, spec["kind"]))
         return self._execute(label, lambda budget_run: self.delegate_command(
             delegate_id, task, turn=turn, budget_run=budget_run), turn)
@@ -823,8 +956,9 @@ class LocalDelegateRunner(LocalWorkerRunner):
 # spawn_worker — the platform loop's own tool, emulated locally
 # ---------------------------------------------------------------------------
 
-#: maverick `worker.SpawnWorkerTool` — a LOOP tool, not an MCP tool, so the
-#: platform's tool list never carries it; the local agent gets it here.
+#: maverick `worker.SpawnWorkerTool` — a LOOP tool, not an MCP tool: the pull
+#: carries the platform's definition in ``agentTools``; this copy of it serves
+#: a pull from an older server.
 SPAWN_WORKER_TOOL = {
     "name": "spawn_worker",
     "description": (
@@ -832,14 +966,38 @@ SPAWN_WORKER_TOOL = {
         "has only read/lookup tools (it cannot write, send messages, or change state). Reserve this for a "
         "distinct part of your task that is itself a MULTI-STEP investigation deserving its own agent loop "
         "— emit several spawn_worker calls in ONE response to run those in parallel. Do NOT wrap a single "
-        "small lookup or web fetch in a worker. EXCEPTION — bulk content: a read that returns large raw "
-        "content belongs in a worker even when it is a single call: the bulk lands in the worker's "
+        "small lookup or web fetch in a worker: `web_prompt` is already a parallel sub-agent (one task can "
+        "cover several URLs, and you can emit several read/web_prompt calls in one response), so a worker "
+        "around it just adds a redundant loop and latency. EXCEPTION — bulk content: a read that returns "
+        "large raw content (full documents, email/message bodies, big exports) belongs in a worker even when "
+        "it is a single call, and batches of such reads especially so: the bulk lands in the worker's "
         "throwaway context instead of yours, and you take back only the distilled answer. Returns the "
         "worker's factual result for you to act on."
     ),
     "inputSchema": {"type": "object", "properties": {"task": {
         "type": "string", "description": "The focused read-only sub-task for the worker."}},
         "required": ["task"]},
+}
+
+#: maverick `tools/emit_plan.EmitPlanTool` — a LOOP tool (planning), served by
+#: the agent's own server; the pulled ``agentTools`` copy is preferred.
+EMIT_PLAN_TOOL = {
+    "name": offer.EMIT_PLAN,
+    "description": (
+        "Record or revise your working TODO list for this task (revisable mid-execution, like TodoWrite). "
+        "Pass the FULL list each call — it replaces the prior plan. Mark items completed as you finish them. "
+        "A reply that contains only this call wastes a full model round: the work you have already designed "
+        "must go out in the same reply as the plan (the plan call beside the first real tool call), and code "
+        "or documents are written directly in that tool call, not drafted first. How finely to plan is in "
+        "this turn's controls."
+    ),
+    "inputSchema": {"type": "object", "properties": {"items": {
+        "type": "array", "description": "The full ordered TODO list (replaces the prior plan).",
+        "items": {"type": "object", "properties": {
+            "content": {"type": "string", "description": "What this step does."},
+            "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"],
+                       "description": "Step status — advance it as you work."}},
+            "required": ["content"]}}}, "required": ["items"]},
 }
 
 #: maverick `WorkerManager._worker_prompt` (depth 1: no nesting).
@@ -893,26 +1051,59 @@ def worker_tool_names(tools: List[Dict[str, Any]]) -> List[str]:
     return out
 
 
+#: shared/effort.py: the band stops, and the worker count each level allows (`_PARALLELISM_WORKERS`).
+_EFFORT_STOPS = ("swift", "balanced", "thorough", "exhaustive")
+_WORKERS_AT_LEVEL = (0, 2, 4, 8)
+#: shared/loop_contract.py `PIN_SYNONYMS["workers"]`.
+_WORKERS_PIN_SYNONYMS = {"low": "balanced", "medium": "thorough", "high": "exhaustive"}
+
+
 def workers_enabled(agent_dir: str) -> bool:
-    """The agent's loop offers spawn_worker unless its `workers` dial is off."""
+    """Whether the platform loop offers spawn_worker at the start of this agent's turn.
+
+    maverick hides spawn_worker when `LoopConfig.parallelism_workers()` is 0 (loop.py
+    `_parallelism_enabled`). That count comes from the `workers` dimension: a pinned stop sets the level,
+    and `auto` (or no value) follows the effort band's DEFAULT stop, so a Swift agent gets no workers.
+    shared/effort.py `_stop_for` / `_resolved_level`, at escalation 0 (the platform can raise an auto
+    dimension toward the band's ceiling for a broad request; the local run starts at the default, as a
+    platform turn does). Offering the tool when the platform hides it changed what the agent did
+    (flyer-builder, 2026-11-29: the local copy sent its picture review to a worker; the platform agent,
+    told the tool was missing, reviewed the pictures itself)."""
     try:
         with open(os.path.join(agent_dir, "config.json"), "r", encoding="utf-8") as fh:
             config = json.load(fh)
     except (OSError, ValueError):
         return False
+    loop = config.get("loop") if isinstance(config, dict) else None
+    loop = loop if isinstance(loop, dict) else {}
+    effort = loop.get("effort") if isinstance(loop.get("effort"), dict) else {}
 
-    def find(node: Any) -> Any:
-        if isinstance(node, dict):
-            if "workers" in node and not isinstance(node["workers"], (dict, list)):
-                return node["workers"]
-            for v in node.values():
-                hit = find(v)
-                if hit is not None:
-                    return hit
-        return None
+    def stop(value: Any, fallback: str) -> str:
+        v = value.strip().lower() if isinstance(value, str) else ""
+        return v if v in _EFFORT_STOPS else fallback
 
-    dial = find(config)
-    return dial not in (None, False, 0, "0", "off", "none")
+    default = stop(effort.get("default"), "balanced")  # shared/effort_contract.py DEFAULT
+    ceiling = stop(effort.get("ceiling"), default)
+    if _EFFORT_STOPS.index(ceiling) < _EFFORT_STOPS.index(default):
+        ceiling = default
+
+    def pin(raw: Any) -> Optional[str]:
+        if not isinstance(raw, str):
+            return None
+        v = raw.strip().lower()
+        if v in ("on", "true", "enabled", "yes", "1"):
+            v = ceiling
+        elif v in ("off", "false", "disabled", "no", "none", "0"):
+            v = "swift"
+        else:
+            v = _WORKERS_PIN_SYNONYMS.get(v, v)
+        return None if v in ("", "auto") else v
+
+    dims = loop.get("dimensions") if isinstance(loop.get("dimensions"), dict) else {}
+    raw = dims.get("workers")
+    chosen = (pin(raw.get("default")) or pin(raw.get("ceiling"))) if isinstance(raw, dict) else pin(raw)
+    level = _EFFORT_STOPS.index(chosen) if chosen in _EFFORT_STOPS else _EFFORT_STOPS.index(default)
+    return _WORKERS_AT_LEVEL[level] > 0
 
 
 class LocalSpawnWorker(LocalWorkerRunner):
@@ -926,7 +1117,7 @@ class LocalSpawnWorker(LocalWorkerRunner):
         here = os.path.dirname(os.path.abspath(__file__))
         names = worker_tool_names(load_tools(self.tools_path))
         ws_args = [os.path.join(here, "soleon_workspace_mcp.py"), os.path.join(self.agent_dir, "workspace"),
-                   "--readable", self.agent_dir, "--read-only",
+                   "--config-dir", self.agent_dir, "--read-only",
                    "--slug", self.slug, "--server-url", self.server_url, "--app-env", self.app_env]
         tools_args = [os.path.abspath(__file__), "--slug", self.slug, "--tools", self.tools_path,
                       "--server-url", self.server_url, "--app-env", self.app_env,
@@ -979,6 +1170,31 @@ class LocalSpawnWorker(LocalWorkerRunner):
 
 #: Written by /run-local-eval next to tools.json for the length of one eval case.
 EVAL_REPLAY_FILE = ".eval-replay.json"
+
+#: Written by `soleon_kb_local_ingest.py prepare-extractor` next to tools.json:
+#: while it exists every platform call this agent makes runs under that LOCAL
+#: knowledge-base extraction job (its session, its integration, emit_document).
+EXTRACTION_FILE = ".local-extraction.json"
+
+
+def extraction_job_of(path: Optional[str]) -> Optional[Dict[str, str]]:
+    """`{callId, jobId}` from the extraction file, or None when there is none."""
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and isinstance(data.get("callId"), str) and isinstance(data.get("jobId"), str):
+        return {"callId": data["callId"], "jobId": data["jobId"]}
+    return None
+
+
+def extraction_args(path: Optional[str]) -> Dict[str, str]:
+    """The `extraction_job_id` / `extraction_call_id` tool arguments, or none."""
+    job = extraction_job_of(path)
+    return {"extraction_job_id": job["jobId"], "extraction_call_id": job["callId"]} if job else {}
 
 
 def load_eval_replay(path: Optional[str], now: Optional[float] = None) -> Optional[Dict[str, Any]]:
@@ -1051,9 +1267,51 @@ def replay_clock_args(replay: Dict[str, Any], platform_name: str, args: Dict[str
     return dict(args, time=moment.strftime("%Y-%m-%d %H:%M"), from_timezone="UTC")
 
 
+def delegate_tool_name(delegates: Dict[str, Dict[str, Any]], delegate_id: str) -> str:
+    """The name the platform's model calls a configured subagent / workflow by
+    (``modelName`` in delegates.json, the display name in tool-name form); a
+    delegates.json from an older pull has none and keeps the id."""
+    return str(delegates.get(delegate_id, {}).get("modelName") or delegate_id)
+
+
 def published_delegates(delegates: Dict[str, Dict[str, Any]], ids: List[str]) -> List[Dict[str, Any]]:
-    return [{"name": i, "description": str(delegates[i].get("description") or ""),
+    return [{"name": delegate_tool_name(delegates, i), "description": str(delegates[i].get("description") or ""),
              "inputSchema": json.loads(json.dumps(DELEGATE_TASK_SCHEMA))} for i in ids]
+
+
+#: Claude Code keeps running a subagent's OLD definition for a few minutes after /pull-agent rewrites
+#: ~/.claude/agents/<slug>.md: the old definition starts the old tool servers, on the old pull's files and
+#: plugin version, and nothing says so. Receipt (2026-11-17): a flyer-builder re-pulled into a second
+#: project ran its first test on the previous pull (another folder, plugin 1.0.9 without result paging):
+#: read_skill overflowed, the agent read skills from the old folder, and the test files were "missing".
+_TOOLS_ARG_RE = re.compile(r'"--tools",\s*("(?:[^"\\]|\\.)*")')
+
+
+def replaced_definition(slug: str, tools_path: str, agents_dir: Optional[str] = None) -> Optional[str]:
+    """The tools.json the CURRENT ~/.claude/agents/<slug>.md serves, when it is not this server's; else None
+    (no file, or a file this check can't read: never block on a guess)."""
+    path = os.path.join(agents_dir or os.path.join(os.path.expanduser("~"), ".claude", "agents"), slug + ".md")
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return None
+    m = _TOOLS_ARG_RE.search(text)
+    if not m:
+        return None
+    try:
+        current = json.loads(m.group(1))
+    except ValueError:
+        return None
+    norm = lambda q: os.path.normcase(os.path.abspath(q))
+    return None if norm(current) == norm(tools_path) else current
+
+
+def stale_definition_note(slug: str, current_tools: str) -> str:
+    return ("Nothing was run: this copy of the agent {} is out of date. A newer pull replaced its definition "
+            "(it now runs from {}), and Claude Code is still running the old one, with the old files and tools. "
+            "Stop here and tell the person to start the agent again in a minute or two, once Claude Code has "
+            "loaded the new definition.".format(slug, os.path.dirname(current_tools)))
 
 
 class AgentToolsServer:
@@ -1067,28 +1325,88 @@ class AgentToolsServer:
                  delegate_ids: Optional[List[str]] = None,
                  spawn_worker: Optional["LocalSpawnWorker"] = None,
                  read_only_views: Optional[Dict[str, str]] = None,
-                 replay_path: Optional[str] = None):
+                 replay_path: Optional[str] = None,
+                 local_model: Optional["LocalModelAnswerer"] = None,
+                 stale_note: Optional[str] = None,
+                 extraction_path: Optional[str] = None,
+                 agent_dir: Optional[str] = None,
+                 background: Optional["soleon_background.BackgroundCalls"] = None,
+                 loop_tools: Optional[Dict[str, Dict[str, Any]]] = None,
+                 page_results: bool = True):
+        """`loop_tools` marks the AGENT's own server (None on a helper's,
+        worker's or workflow manager's): the tools the platform loop offers on
+        its own, as the pull recorded them (``agentTools``; may be empty for an
+        older pull). It brings emit_plan when the platform offers it, the
+        platform's definitions of spawn_worker and the background tools, and
+        the approval tools only while an approval is waiting."""
         self.slug = slug
+        #: The pulled agent's directory: where a file the agent hands over
+        #: from its LOCAL workspace is kept for delivery (soleon_progress.py).
+        self.agent_dir = agent_dir
+        #: The extraction file (EXTRACTION_FILE): read on every call, so a job
+        #: set or released while this server runs applies to its next call.
+        self.extraction_path = extraction_path
+        #: Set when this server was started from a definition a newer pull replaced: every call refuses.
+        self.stale_note = stale_note
+        #: Answers the model calls a code run of one of this server's calls is
+        #: waiting on, with the agent's LOCAL model (never the platform's).
+        self.local_model = local_model
         #: /run-local-eval's replay file: while it exists, a call an eval declared is answered from it.
         self.replay_path = replay_path
         self.app_env = app_env
+        #: The approval tools are offered only on the agent's own server, and
+        #: only while the person has an approval waiting (the platform's offer
+        #: rule, shared/backend_tools.py GROUPS "approval": "Offered only while
+        #: one is pending ... Never in a sub-agent"). The platform decides it at
+        #: the start of a turn; so does this server, when it starts for a run.
+        self.loop_tools = loop_tools
+        self.approval_offered = loop_tools is not None and offer.approval_pending(agent_dir)
+        tools = [t for t in tools if t.get("name") not in offer.APPROVAL_TOOLS or self.approval_offered]
+        if loop_tools is not None:
+            # The platform's model is not offered a tool whose ``modelName`` is null (a surface the parent
+            # holds for configured subagents only); a helper's own server still serves it.
+            tools = [t for t in tools if not ("modelName" in t and t["modelName"] is None
+                                              and t.get("kind", "external") == "external")]
         self.tools = tools
         self.published = published_tools(tools, include_members=include_members)
         #: Configured subagents / workflows this server offers as tools.
         self.delegate_runner = delegate_runner
         self.delegate_ids = [i for i in (delegate_ids or []) if delegate_runner and i in delegate_runner.delegates]
         taken = {t["name"] for t in self.published}
-        self.delegate_ids = [i for i in self.delegate_ids if i not in taken]
+        self.delegate_ids = [i for i in self.delegate_ids
+                             if delegate_tool_name(delegate_runner.delegates, i) not in taken]
+        #: published name -> configured subagent / workflow id
+        self._delegate_by_name = {delegate_tool_name(delegate_runner.delegates, i): i for i in self.delegate_ids}
         if self.delegate_runner is not None:
             self.published += published_delegates(self.delegate_runner.delegates, self.delegate_ids)
+        own = loop_tools or {}
+        #: emit_plan, served here (the agent's own server, when the platform offers it).
+        self.plans: Optional[Dict[str, "offer.PlanState"]] = None
+        if loop_tools is not None and offer.EMIT_PLAN in own and offer.EMIT_PLAN not in taken:
+            self.plans = {}
+            self.published.append(offer.loop_tool(own, offer.EMIT_PLAN, EMIT_PLAN_TOOL))
         #: The loop's `spawn_worker` (the AGENT's server only).
         self.spawn_worker = spawn_worker if spawn_worker is not None and "spawn_worker" not in taken else None
         if self.spawn_worker is not None:
-            self.published.append(json.loads(json.dumps(SPAWN_WORKER_TOOL)))
-        #: Long results this process returned in pages: id → full text.
+            self.published.append(offer.loop_tool(own, "spawn_worker", SPAWN_WORKER_TOOL))
+        #: Long results this process returned in parts: id -> full text. Where
+        #: the platform's own `read_tool_result` is offered, a long result is
+        #: cut and read back the platform's way; elsewhere (a helper holding only
+        #: an integration's tools) through `read_result_page`.
         self._pages: Dict[str, str] = {}
-        if tools and READ_RESULT_PAGE_TOOL["name"] not in taken:
+        #: False on the workspace server's platform file tools: read_file pages itself, by line.
+        self.page_results = page_results
+        self.reads_with_platform_reader = PLATFORM_RESULT_READER in taken
+        if (tools and page_results and not self.reads_with_platform_reader
+                and READ_RESULT_PAGE_TOOL["name"] not in taken):
             self.published.append(json.loads(json.dumps(READ_RESULT_PAGE_TOOL)))
+        #: AHP-1834 — the AGENT's own server runs helpers, workflows and
+        #: workers in the background (soleon_background.py), with the three
+        #: background tools; None on every other server.
+        self.background = background
+        if background is not None:
+            self.published += [offer.loop_tool(own, t["name"], t) for t in soleon_background.TOOLS
+                               if t["name"] not in taken]
         #: A WORKER's server: tool → the writing parameter its view drops and refuses.
         self.read_only_views = dict(read_only_views or {})
         for t in self.published:
@@ -1116,27 +1434,198 @@ class AgentToolsServer:
         #: approval likewise covers the calls its worker makes, and a headless
         #: worker has nobody to ask.
         self.pre_approved = pre_approved
+        #: A step's calls run together (soleon_parallel.py); what they share
+        #: in this process (long-result pages, local hand-overs, the slow-call
+        #: stack dump) is changed under this lock.
+        self._state_lock = threading.RLock()
+        self._slow_calls = 0
+        #: The step's platform calls go to Soleon as one request, which runs
+        #: them together in one turn (soleon_parallel.PlatformBatcher).
+        self._batcher = soleon_parallel.PlatformBatcher(self._send_one, self._send_batch, log=_log)
+        soleon_parallel.register_errors(MissingTokenError, AuthError, ToolError, TransportError)
+
+    def _follow(self, envelope: Any, what: str) -> Any:
+        """A platform answer followed to its end (pending -> done / error)."""
+        return await_control(
+            self.client, self.slug, envelope, app_env=self.app_env,
+            interval_s=self.poll_interval_s,
+            on_wait=lambda env: _log("{} still running on the platform (call_id {})".format(
+                what, env.get("call_id"))),
+            answer_models=self.local_model.answer if self.local_model is not None else None,
+        )
+
+    def _send_one(self, call: Dict[str, Any]) -> Any:
+        return self._follow(self.client.call_tool("call_agent_tool", call), str(call.get("name")))
+
+    def _send_batch(self, calls: List[Dict[str, Any]]) -> Any:
+        first = calls[0]
+        body = {"slug": first["slug"], "app_env": first["app_env"],
+                "calls": [{"name": c["name"], "args": c["args"]} for c in calls],
+                "conversation": first.get("conversation"), "turn": first.get("turn")}
+        try:
+            envelope = self.client.call_tool("call_agent_tools", body)
+        except ToolError as exc:
+            text = "{} {}".format(exc, json.dumps(exc.payload or {}, default=str))
+            if soleon_parallel.batch_refused(text):
+                raise soleon_parallel.BatchUnsupported(str(exc)[:200]) from exc
+            raise
+        if isinstance(envelope, dict) and envelope.get("state") not in ("pending", "done") and soleon_parallel.batch_refused(
+                json.dumps(envelope, default=str)[:4000]):
+            raise soleon_parallel.BatchUnsupported(str(envelope.get("detail") or envelope.get("error"))[:200])
+        envelope = self._follow(envelope, ", ".join(str(c.get("name")) for c in calls))
+        if isinstance(envelope, dict) and envelope.get("state") == "error" and soleon_parallel.batch_refused(
+                "{} {}".format(envelope.get("error"), envelope.get("detail"))):
+            # The agent's container predates the op: the calls go one by one.
+            raise soleon_parallel.BatchUnsupported(str(envelope.get("detail"))[:200])
+        return envelope
+
+    def listed(self) -> List[Dict[str, Any]]:
+        """`tools/list`: every tool marked to run alongside the step's other
+        calls, as on Soleon, except one that needs the person's approval."""
+        return [t if self._platform_name.get(t["name"], t["name"]) in self._gated
+                else soleon_parallel.mark_concurrent(t) for t in self.published]
+
+    def _slow_watch(self, start: bool) -> None:
+        """The slow-call stack dump (SLOW_CALL_DUMP_S) is one timer per
+        process: armed while any platform call is running."""
+        with self._state_lock:
+            self._slow_calls += 1 if start else -1
+            if start and self._slow_calls == 1:
+                faulthandler.dump_traceback_later(SLOW_CALL_DUMP_S, repeat=True)
+            elif not start and self._slow_calls == 0:
+                faulthandler.cancel_dump_traceback_later()
 
     def call(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        if self.stale_note:
+            return _text_result(self.stale_note, True)
         if name == READ_RESULT_PAGE_TOOL["name"] and name not in self._platform_name:
             return self._read_page(arguments or {})
-        return self._paged(name, self._call(name, arguments))
+        if self.background is None:
+            return self._paged(name, self._call(name, arguments))
+        out = self._call_with_background(name, dict(arguments or {}))
+        finished = self.background.take_finished()
+        if finished:
+            # A tool server cannot speak to the model by itself: a finished
+            # call's result rides on the agent's next tool result.
+            out = dict(out, content=list(out.get("content") or []) + self.background.delivery(finished))
+        return out
+
+    def _always_in_background(self, name: str, args: Dict[str, Any]) -> bool:
+        """Every helper call: a configured subagent or workflow, spawn_worker,
+        and an integration helper run here (unless it still needs the
+        person's approval, which the agent must get first)."""
+        if name in self._delegate_by_name or (name == "spawn_worker" and self.spawn_worker is not None):
+            return True
+        entry = self._by_name.get(self._platform_name.get(name, name)) or {}
+        if self.local_workers is not None and local_worker_of(entry) is not None:
+            return not (entry.get("approval") and not (args.get("approved") or self.pre_approved))
+        return False
+
+    def _call_with_background(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        bg = self.background
+        mine = name in soleon_background.TOOL_NAMES and name not in self._platform_name
+        if mine and name == soleon_background.WAIT_TOOL:
+            ids = args.get("ids")
+            timeout = args.get("timeout_s")
+            return _text_result(bg.wait([str(i) for i in ids] if isinstance(ids, list) and ids else None,
+                                        timeout if isinstance(timeout, (int, float)) else None))
+        if mine and name == soleon_background.STOP_TOOL:
+            text = bg.stop(str(args.get("id") or ""), str(args.get("mode") or ""))
+            return _text_result(text, text.startswith("Error"))
+        if set(args) == {"background_id"}:
+            # The model copied the shape a delivered result arrives in (the platform loop's own answer).
+            return _text_result("Error: a background call's result arrives by itself. To wait for {}, call "
+                                "{}.".format(args["background_id"], soleon_background.WAIT_TOOL), True)
+        if mine and name == soleon_background.RUN_TOOL:
+            inner, inner_args = args.get("tool"), args.get("arguments")
+            # Claude Code names this server's tools `mcp__soleon-agent-tools__<name>`, and the routing section
+            # tells the agent to call them so; a prefixed name here is the same tool. Refusing it made the agent
+            # write its first background build out twice (flyer-builder r42/r43, 2026-11-25: 10-17 s lost).
+            prefix = "mcp__{}__".format(SERVER_INFO["name"])
+            if isinstance(inner, str) and inner.startswith(prefix):
+                inner = inner[len(prefix):]
+            usable = sorted(t["name"] for t in self.published if t["name"] not in soleon_background.TOOL_NAMES
+                            and t["name"] not in (READ_RESULT_PAGE_TOOL["name"], offer.EMIT_PLAN))
+            if not isinstance(inner, str) or inner not in usable:
+                return _text_result("{!r} is not one of your tools that can run in the background. Use one of: "
+                                    "{}.".format(inner, ", ".join(usable)), True)
+            if not isinstance(inner_args, dict):
+                return _text_result("arguments must be an object holding the tool's arguments.", True)
+            name, args = inner, dict(inner_args)
+        elif not self._always_in_background(name, args):
+            return self._paged(name, self._call(name, args))
+        call = bg.start(name, lambda n=name, a=args: self._paged(n, self._call(n, a)))
+        _log("{} started in the background as {}".format(name, call.id))
+        return _text_result(bg.started_text(call))
 
     def _paged(self, name: str, out: Dict[str, Any]) -> Dict[str, Any]:
-        """A text-only result longer than RESULT_PAGE_CHARS comes back as its first page, with the id and
-        offset that read_result_page continues from."""
+        """A text-only result longer than RESULT_PAGE_CHARS (what Claude Code passes to the model whole) is
+        cut. Where the agent holds read_tool_result it is cut as the platform cuts a result too large to show
+        (its start, a note naming read_tool_result, its end); elsewhere it comes back as its first page, with
+        the id and offset that read_result_page continues from."""
         parts = out.get("content") or []
         if not parts or any(p.get("type") != "text" for p in parts):
             return out
         text = "\n".join(p["text"] for p in parts)
-        if len(text) <= RESULT_PAGE_CHARS:
+        if len(text) <= RESULT_PAGE_CHARS or not self.page_results:
             return out
-        page_id = "r{}".format(len(self._pages) + 1)
-        self._pages[page_id] = text
+        if self.reads_with_platform_reader:
+            return self._cut(name, text, out.get("isError", False))
+        with self._state_lock:
+            page_id = "r{}".format(len(self._pages) + 1)
+            self._pages[page_id] = text
         return self._page(page_id, 0, out.get("isError", False))
 
+    def _cut(self, name: str, text: str, is_error: bool) -> Dict[str, Any]:
+        """mcp_server's large-result note, with this transport's smaller head."""
+        import hashlib
+        with self._state_lock:
+            node_id = "node_" + hashlib.sha256("{}#{}#{}#tool:{}".format(
+                self.turn.current(), len(self._pages), time.time(), name).encode()).hexdigest()[:24]
+            self._pages[node_id] = text
+        total = len(text)
+        read_call = "read_tool_result(result_id=\"{}\", offset={{}})".format(node_id)
+        note_len = len("\n…[{} chars not shown — read them with {}. To keep a result this large out of the "
+                       "conversation next time, call the tool through save_tool_result_to_file]…\n".format(
+                           total, read_call.format(total)))
+        head = RESULT_PAGE_CHARS - RESULT_TAIL_CHARS - note_len
+        hidden = total - head - RESULT_TAIL_CHARS
+        note = ("\n…[{} chars not shown — read them with {}. To keep a result this large out of the conversation "
+                "next time, call the tool through save_tool_result_to_file]…\n".format(hidden, read_call.format(head)))
+        return _text_result(text[:head] + note + text[-RESULT_TAIL_CHARS:], is_error)
+
+    def _read_stored(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        """read_tool_result for a result this server cut (mcp_server._node_page, at most RESULT_PAGE_CHARS a
+        page)."""
+        node_id = str(args.get("result_id") or "")
+        with self._state_lock:
+            text = self._pages[node_id]
+        try:
+            start = max(0, int(args.get("offset") or 0))
+        except (TypeError, ValueError):
+            start = 0
+        # The platform's 50,000-character page, made small enough that a page and its note pass whole.
+        page_max = min(50_000, RESULT_PAGE_CHARS - 300)
+        try:
+            size = min(page_max, max(1, int(args["limit"]))) if args.get("limit") else page_max
+        except (TypeError, ValueError):
+            size = page_max
+        total = len(text)
+        if start == 0 and total <= size:
+            return _text_result(text)
+        if start >= total:
+            return _text_result("[end of node {} — it has {} characters; nothing after offset {}]".format(
+                node_id, total, start))
+        end = min(total, start + size)
+        page = text[start:end]
+        if end < total:
+            return _text_result(page + "\n…[characters {}–{} of {}. Next part: read_tool_result(result_id=\"{}\", "
+                                       "offset={})]".format(start, end, total, node_id, end))
+        return _text_result(page + "\n[end of node {} — characters {}–{} of {}]".format(node_id, start, end, total))
+
     def _page(self, page_id: str, offset: int, is_error: bool = False) -> Dict[str, Any]:
-        text = self._pages[page_id]
+        with self._state_lock:
+            text = self._pages[page_id]
         end = min(offset + RESULT_PAGE_CHARS, len(text))
         tail = ("\n\n(Showing characters {}-{} of {}. Call read_result_page with id={!r} and offset={} for "
                 "the rest. This result is INCOMPLETE: read the rest before you answer.)".format(
@@ -1146,20 +1635,30 @@ class AgentToolsServer:
 
     def _read_page(self, args: Dict[str, Any]) -> Dict[str, Any]:
         page_id = str(args.get("id") or "")
-        if page_id not in self._pages:
+        with self._state_lock:
+            text = self._pages.get(page_id)
+        if text is None:
             return _text_result("No long result {!r} in this session; call the tool again.".format(page_id), True)
         try:
             offset = int(args.get("offset") or 0)
         except (TypeError, ValueError):
             return _text_result("offset must be a whole number.", True)
-        if not 0 <= offset < len(self._pages[page_id]):
-            return _text_result("offset must be between 0 and {}.".format(len(self._pages[page_id]) - 1), True)
+        if not 0 <= offset < len(text):
+            return _text_result("offset must be between 0 and {}.".format(len(text) - 1), True)
         return self._page(page_id, offset)
 
     def _call(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
         if name not in {t["name"] for t in self.published}:
             return _text_result("Unknown tool {!r} — not one of this agent's external tools.".format(name), True)
         args = dict(arguments or {})
+        if (name == PLATFORM_RESULT_READER and self.reads_with_platform_reader
+                and str(args.get("result_id") or "") in self._pages):
+            return self._read_stored(args)  # a result this server cut; any other id is the platform's
+        if name == offer.EMIT_PLAN and self.plans is not None:
+            # A loop tool: the platform loop answers it itself, with no tool server behind it.
+            with self._state_lock:
+                plan = self.plans.setdefault(self.turn.current(), offer.PlanState())
+                return _text_result(plan.emit(args.get("items")))
         if name == "spawn_worker" and self.spawn_worker is not None:
             return self.spawn_worker.spawn(str(args.get("task") or ""), turn=self.turn.current())
         view = self.read_only_views.get(name)
@@ -1168,11 +1667,27 @@ class AgentToolsServer:
                                 "that spawned you saves it.".format(name, view), True)
         if view:
             args.pop(view, None)
-        if name in self.delegate_ids:
-            return self.delegate_runner.run_delegate(name, str(args.get("task") or ""), turn=self.turn.current())
+        if name in self._delegate_by_name:
+            return self.delegate_runner.run_delegate(self._delegate_by_name[name], str(args.get("task") or ""),
+                                                     turn=self.turn.current())
         # Only the JSON boolean true is an approval: a string such as "false" never is.
         approved = args.pop("approved", False) is True or self.pre_approved
         platform_name = self._platform_name.get(name, name)
+        if platform_name == "attach_file" and self.agent_dir:
+            # The platform's attach_file reads the PLATFORM copy of the
+            # workspace, which does not hold a file this agent wrote locally:
+            # a local file is handed over here. Anything else (a file a
+            # platform tool made) goes to the platform as before.
+            entry = self._by_name.get(platform_name) or {}
+            if entry.get("approval") and not approved:
+                return self.render(name, {"state": "error", "error": "approval_required"})
+            import soleon_progress
+            with self._state_lock:  # one hand-over list per turn, appended to by each call
+                handled, text = soleon_progress.stage_local_file(
+                    Path(self.agent_dir), self.turn.current(), str(args.get("path") or ""), args.get("filename"))
+            if handled:
+                _log("attach_file {} handled locally".format(args.get("path")))
+                return _text_result(text, text.startswith("Error"))
         replay = load_eval_replay(self.replay_path)
         if replay is not None:
             decl = find_declared_response(replay.get("toolResponses"), (name, platform_name), args)
@@ -1196,22 +1711,22 @@ class AgentToolsServer:
         # A platform call normally answers within the wire's ~25 s limit (pending after that). Two local
         # workers went silent inside one web_fetch for 20 minutes with no error (2026-11-02): past
         # SLOW_CALL_DUMP_S every thread's stack goes to stderr, which Claude Code keeps in its MCP log.
-        faulthandler.dump_traceback_later(SLOW_CALL_DUMP_S, repeat=True)
+        self._slow_watch(True)
         try:
-            # AHP-1477 G4: an approved call goes to its own tool (scope agent.approve);
-            # call_agent_tool carries no approval and refuses a tool marked "requires approval".
-            envelope = self.client.call_tool(platform_tool_for(approved), {
+            call = {
                 "slug": self.slug, "app_env": self.app_env,
                 "name": platform_name, "args": args,
                 "conversation": self.conversation.current(),
                 "turn": self.turn.current(),
-            })
-            envelope = await_control(
-                self.client, self.slug, envelope, app_env=self.app_env,
-                interval_s=self.poll_interval_s,
-                on_wait=lambda env: _log("{} still running on the platform (call_id {})".format(
-                    name, env.get("call_id"))),
-            )
+                **extraction_args(self.extraction_path),
+            }
+            if approved:
+                # AHP-1477 G4: an approved call runs alone on its own tool (scope
+                # agent.approve); call_agent_tool and the call_agent_tools batch
+                # carry no approval and refuse a tool marked "requires approval".
+                envelope = self._follow(self.client.call_tool(APPROVED_TOOL, call), name)
+            else:
+                envelope = self._batcher.run(call)
         except MissingTokenError as exc:
             return _text_result(str(exc), True)
         except AuthError as exc:
@@ -1228,8 +1743,54 @@ class AgentToolsServer:
         except TransportError as exc:
             return _text_result("Could not reach Soleon: {}. Retry once the platform is reachable.".format(exc), True)
         finally:
-            faulthandler.cancel_dump_traceback_later()
-        return self._with_identity_hint(name, args, self.render(name, envelope))
+            self._slow_watch(False)
+        self._record_activity(platform_name, entry, envelope, args)
+        return self._note_approval(platform_name, envelope,
+                                   self._with_identity_hint(name, args, self.render(name, envelope)))
+
+    def _note_approval(self, platform_name: str, envelope: Any, out: Dict[str, Any]) -> Dict[str, Any]:
+        """Keep the platform's approval state for the next run's offer: a result
+        carrying the broker's approval envelope means an approval is now
+        waiting (the next run offers approve_pending_action and
+        cancel_pending_action, as the platform's next turn does); either of
+        those answering means it is resolved. On the agent's own server the
+        result also carries the note the platform loop adds after such a
+        result (approval_handoff.APPROVAL_NOTE)."""
+        if platform_name in offer.APPROVAL_TOOLS:
+            if isinstance(envelope, dict) and envelope.get("state") == "done":
+                offer.mark_approval_pending(self.agent_dir, False)
+            return out
+        if not isinstance(envelope, dict) or envelope.get("state") != "done":
+            return out
+        result = envelope.get("result")
+        value = result.get("result") if isinstance(result, dict) and "result" in result else result
+        texts = ([value] if not isinstance(value, list) else
+                 [p.get("text") for p in value if isinstance(p, dict) and p.get("type") == "text"])
+        if not any(offer.approval_request(v) is not None for v in texts):
+            return out
+        offer.mark_approval_pending(self.agent_dir, True, platform_name)
+        if self.loop_tools is not None:
+            out = dict(out, content=list(out.get("content") or []) + [{"type": "text", "text": "\n\n" + offer.APPROVAL_NOTE}])
+        return out
+
+    def _record_activity(self, platform_name: str, entry: Dict[str, Any], envelope: Any,
+                         args: Optional[Dict[str, Any]] = None) -> None:
+        """Live activity (soleon_activity.py): when the app that started this
+        run names a feed and the agent's Live activity setting is on (Soleon
+        says so on the reply), the finished call and the files it saved that
+        the setting shows go to the app's feed, on a background thread. Never
+        fails or slows the call."""
+        import soleon_activity
+        try:
+            feed = soleon_activity.current()
+            if feed is None or not isinstance(envelope, dict) or envelope.get("state") not in ("done", "error"):
+                return
+            if soleon_activity.live_activity_of(envelope) == "off":
+                return
+            feed.add(platform_name, entry, soleon_activity.saved_files_of(envelope), self.turn.current() or "",
+                     args=args)
+        except Exception as exc:  # noqa: BLE001 — the feed is best effort; the call's own result stands
+            _log("live activity entry for {} not written: {}".format(platform_name, exc))
 
     def _schema_for(self, name: str) -> Dict[str, Any]:
         for t in self.published:
@@ -1295,7 +1856,7 @@ def handle_message(server: AgentToolsServer, msg: Dict[str, Any]) -> Optional[Di
     if method == "ping":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": server.published}}
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": server.listed()}}
     if method == "tools/call":
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
@@ -1307,8 +1868,19 @@ def handle_message(server: AgentToolsServer, msg: Dict[str, Any]) -> Optional[Di
 
 
 def serve(server: AgentToolsServer, stdin=None, stdout=None) -> None:
+    """Every `tools/call` on its own thread, as the platform runs a step's
+    calls (soleon_parallel.py); everything else answered in turn."""
     inp = stdin or sys.stdin.buffer
-    out = stdout or sys.stdout.buffer
+    write = soleon_parallel.line_writer(stdout or sys.stdout.buffer)
+    calls = soleon_parallel.ParallelCalls(write, soleon_parallel.fanout_of(server.agent_dir), log=_log)
+
+    def answer(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        try:
+            return handle_message(server, msg)
+        except Exception as exc:  # noqa: BLE001 — one bad call must not kill the server
+            _log("internal error on {}: {}".format(msg.get("method"), type(exc).__name__))
+            return {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": str(exc)}}
+
     for raw in inp:
         line = raw.strip()
         if not line:
@@ -1320,14 +1892,13 @@ def serve(server: AgentToolsServer, stdin=None, stdout=None) -> None:
             continue
         if not isinstance(msg, dict):
             continue
-        try:
-            resp = handle_message(server, msg)
-        except Exception as exc:  # noqa: BLE001 — one bad call must not kill the server
-            _log("internal error on {}: {}".format(msg.get("method"), type(exc).__name__))
-            resp = {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": str(exc)}}
+        if msg.get("method") == "tools/call" and msg.get("id") is not None:
+            calls.submit(msg, answer)
+            continue
+        resp = answer(msg)
         if resp is not None:
-            out.write((json.dumps(resp) + "\n").encode("utf-8"))
-            out.flush()
+            write(resp)
+    calls.join()
 
 
 def _pulled_model(agent_dir: str) -> str:
@@ -1390,11 +1961,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     # run, read by the SubagentStop hook when it records the prompt + answer.
     turn = TurnTracker(None, fixed=args.turn) if args.turn else TurnTracker(os.path.join(agent_dir, TURN_FILE_NAME))
     workers = None
+    model = args.model or _pulled_model(agent_dir)
+    # Every server answers its code runs' model calls locally — the agent's
+    # and each worker's — on the agent's local model.
+    local_model = LocalModelAnswerer(model, claude_binary, log=_log)
     if args.only is None:
         # Only the AGENT'S server runs wrappers' workers. A worker's own server
         # (`--only`) holds an integration's individual tools and never a
         # wrapper, so a worker can never start another worker.
-        model = args.model or _pulled_model(agent_dir)
         workers = LocalWorkerRunner(slug=args.slug, tools_path=args.tools, server_url=args.server_url,
                                     model=model, app_env=args.app_env, credentials=args.credentials)
     delegates = load_delegates(agent_dir)
@@ -1419,6 +1993,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         spawner = LocalSpawnWorker(slug=args.slug, tools_path=args.tools, server_url=args.server_url,
                                    model=args.model or _pulled_model(agent_dir), app_env=args.app_env,
                                    credentials=args.credentials, timeout_s=SPAWN_WORKER_TIMEOUT_S)
+    # Only the agent's own server is started from ~/.claude/agents/<slug>.md; a helper's, worker's or
+    # member's server is started by this one (--only, --turn, --worker) and follows it.
+    stale_note = None
+    if args.only is None and args.turn is None and not args.worker:
+        current = replaced_definition(args.slug, args.tools)
+        if current:
+            stale_note = stale_definition_note(args.slug, current)
+            _log("started from a replaced definition: {} now runs from {}".format(args.slug, current))
+    # AHP-1834 — background calls on the agent's own server only: its
+    # SubagentStop hook holds the answer while a call is open. A helper's,
+    # worker's or workflow manager's server runs its calls as before.
+    own_server = args.only is None and args.turn is None and not args.worker
+    background = soleon_background.BackgroundCalls(agent_dir) if own_server else None
     server = AgentToolsServer(args.slug, tools, client, app_env=args.app_env,
                               poll_interval_s=args.poll_interval, conversation=tracker, turn=turn,
                               local_workers=workers, pre_approved=args.pre_approved,
@@ -1426,9 +2013,27 @@ def main(argv: Optional[List[str]] = None) -> int:
                               delegate_runner=delegate_runner, delegate_ids=delegate_ids,
                               spawn_worker=spawner,
                               read_only_views=WORKER_READ_ONLY_VIEWS if args.worker else None,
-                              replay_path=os.path.join(agent_dir, EVAL_REPLAY_FILE))
+                              replay_path=os.path.join(agent_dir, EVAL_REPLAY_FILE),
+                              local_model=local_model, stale_note=stale_note,
+                              extraction_path=os.path.join(agent_dir, EXTRACTION_FILE),
+                              agent_dir=agent_dir, background=background,
+                              loop_tools=offer.load_agent_tools(args.tools) if own_server else None)
     _log("serving {} external tool(s) for {} via {}".format(len(server.published), args.slug, client.server_url))
-    serve(server)
+    # The agent's own server hosts the session's batch broker: the workspace server's platform calls join
+    # this server's batch, so one step's calls from both servers are one request (soleon_parallel.py).
+    broker = None
+    if own_server:
+        try:
+            broker = soleon_parallel.BatchBroker(agent_dir, server._batcher, log=_log).start()
+        except OSError as exc:
+            _log("no batch broker ({}); the workspace server batches its own calls".format(exc))
+    try:
+        serve(server)
+    finally:
+        if broker is not None:
+            broker.close()
+        if background is not None:
+            background.close()  # nothing outlives the server
     return 0
 
 

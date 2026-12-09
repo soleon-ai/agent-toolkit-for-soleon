@@ -283,7 +283,7 @@ def extract(repo_root: Path) -> dict:
         "contract_version": CONTRACT_VERSION,
         "engine_version": ENGINE_VERSION,
         "source": {
-            "repo": "oppizi/agent-infra",
+            "repo": "soleon-ai/soleon",
             "files": list(SOURCE_FILES),
         },
         "pk_template": prefix + "{app_env}#AGENT#{slug}",

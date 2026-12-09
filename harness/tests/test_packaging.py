@@ -28,6 +28,7 @@ PLUGIN = PLUGINS_DIR / "soleon"
 # plugin whose skill vanished.
 EXPECTED_SKILLS = {
     "attach-tool-server",
+    "build-knowledge-base",
     "browse-knowledge",
     "change-a-setting",
     "compare-environments",
@@ -73,15 +74,24 @@ STDLIB_OK = {
     "select", "stat", "tempfile", "uuid", "base64", "mimetypes", "fnmatch",
     "dataclasses", "functools", "textwrap", "difflib",
     # the local message budget (bin/soleon_message_budget.py)
-    "contextlib", "fcntl", "shlex",
+    "contextlib", "fcntl", "msvcrt", "shlex",
     # the slow-call stack dump in bin/soleon_agent_tools_mcp.py
     "faulthandler",
+    # the "Sent at:" line in the agent's own time zone (bin/soleon_turn_hooks.py; stdlib since 3.9)
+    "zoneinfo",
+    # bin/soleon_activity.py writes a local run's live activity feed in order,
+    # and strips format characters from a detail
+    "queue", "unicodedata",
+    # bin/soleon_kb_local_ingest.py answers model calls as they finish
+    "concurrent",
     # write-skill-scripts: the local runner, the script template and its example fakes
     "asyncio", "importlib", "csv",
     # the macOS Keychain read in bin/soleon_mcp_client.py
     "getpass",
     # pull-knowledge-base: ASCII-safe source file names
     "unicodedata",
+    # bin/soleon_newest.py runs the newest installed version's script in-process
+    "runpy",
 }
 # The plugin's OWN modules that its scripts import from a sibling path (they ship
 # together, so they are not third-party): the deploy-agent engine seam plus every
@@ -207,7 +217,7 @@ def test_plugin_manifest_and_discovery_surface():
 
 def test_root_marketplace_lists_the_plugin():
     """The ROOT manifest is the distribution surface — `/plugin marketplace add
-    oppizi/agent-toolkit-for-soleon` resolves it.
+    soleon-ai/agent-toolkit-for-soleon` resolves it.
 
     A nested `plugins/*/.claude-plugin/marketplace.json` must stay deleted: it would
     declare the SAME marketplace name as this one.

@@ -332,6 +332,53 @@ def test_first_save_without_a_draft_omits_expected_updated_at(tmp_path, capsys):
     assert "draft created" in json.loads(out)["systemMessage"]
 
 
+NO_DRAFT_ANSWER = {"status": 409, "no_draft": True, "conflict": False,
+                   "detail": "No edit draft exists for this agent.", "current_draft": {},
+                   "next_action": "Retry patch_agent_draft without expected_updated_at"}
+
+
+def test_a_save_after_the_draft_was_deployed_creates_a_new_draft_with_the_edit(agent_dir, capsys):
+    """Flyer Builder, 2026-11-29: the pulled draft was deployed, then a skill was
+    edited. The save carried the old draft's etag, the platform answered NO_DRAFT,
+    and the hook reported success and rebuilt the local copy from the published
+    agent, erasing the edit. The save now retries without the guard."""
+    class DeployedClient(FakeClient):
+        def __init__(self, server_url):
+            super().__init__(server_url)
+            self.answers = [NO_DRAFT_ANSWER,
+                            {"status": 201, "body": {"patched": True, "draft_created": True, "draft_etag": "77",
+                                                     "changed_keys": ["soul"], "deleted_keys": []}}]
+            self.draft_after_save = draft_envelope(True, "77")
+
+        def call_tool(self, name, arguments):
+            if name == "patch_agent_draft":
+                self.patch_answer = self.answers.pop(0)
+            return super().call_tool(name, arguments)
+
+    (agent_dir / "SOUL.md").write_text("mine", encoding="utf-8")
+    code, out, err = _run_hook(agent_dir / "SOUL.md", capsys, factory=DeployedClient)
+    assert code == 0, err
+    patches = [args for name, args in FakeClient.instances[0].calls if name == "patch_agent_draft"]
+    assert len(patches) == 2
+    assert patches[0]["expected_updated_at"] == 1726560000000 and "expected_updated_at" not in patches[1]
+    assert patches[1]["changes"]["soul"] == "mine"
+    assert json.loads((agent_dir / "pull.json").read_text())["draftEtag"] == "77"
+    assert "draft created" in json.loads(out)["systemMessage"]
+
+
+def test_a_refusal_without_an_error_key_blocks_and_keeps_the_local_edit(agent_dir, capsys):
+    class StillNoDraftClient(FakeClient):
+        def __init__(self, server_url):
+            super().__init__(server_url)
+            self.patch_answer = NO_DRAFT_ANSWER
+
+    (agent_dir / "SOUL.md").write_text("mine", encoding="utf-8")
+    code, out, err = _run_hook(agent_dir / "SOUL.md", capsys, factory=StillNoDraftClient)
+    assert code == 2 and out == "" and "No edit draft exists" in err
+    assert (agent_dir / "SOUL.md").read_text(encoding="utf-8") == "mine"
+    assert {name for name, _ in FakeClient.instances[0].calls} == {"patch_agent_draft"}  # no rebuild
+
+
 def test_no_change_answer_is_reported_not_treated_as_failure(agent_dir, capsys):
     class NoChangeClient(FakeClient):
         def __init__(self, server_url):
@@ -344,13 +391,15 @@ def test_no_change_answer_is_reported_not_treated_as_failure(agent_dir, capsys):
 
 def test_hooks_json_wires_the_script_on_write_edit_multiedit():
     hooks = json.loads((PLUGIN / "hooks" / "hooks.json").read_text())
-    (entry,) = hooks["hooks"]["PostToolUse"]
+    (entry,) = [e for e in hooks["hooks"]["PostToolUse"]
+                if any("soleon_draft_sync.py" in h["command"] for h in e["hooks"])]
     assert entry["matcher"] == "Write|Edit|MultiEdit"
     (cmd,) = entry["hooks"]
     assert cmd["type"] == "command"
     # Python starts only for a save under .soleon/ (the shell checks first).
     assert cmd["command"].startswith('i=$(cat); case "$i" in *.soleon*) ;; *) exit 0 ;; esac; ')
-    assert cmd["command"].endswith('printf \'%s\' "$i" | "$p" "${CLAUDE_PLUGIN_ROOT}/bin/soleon_draft_sync.py"')
+    assert cmd["command"].endswith('printf \'%s\' "$i" | "$p" "${CLAUDE_PLUGIN_ROOT}/bin/soleon_newest.py" '
+                                   '"${CLAUDE_PLUGIN_ROOT}/bin/soleon_draft_sync.py"')
 
 
 def test_save_rebuilds_the_subagent_definition_the_next_run_spawns_from(agent_dir, tmp_path, capsys):
@@ -399,3 +448,49 @@ def test_a_failed_rebuild_says_the_agent_still_holds_the_old_rules(agent_dir, ca
     assert code == 0, err  # the platform save succeeded; never block on the rebuild
     message = json.loads(out)["systemMessage"]
     assert "NOT rebuilt" in message and "OLD rules" in message and "/pull-agent" in message
+
+
+
+# --- large skill files go staged (2026-11-24: a 430 KB engine made every save of the flyer builder fail) ---
+
+class _StageClient:
+    def __init__(self):
+        self.staged = []
+
+    def call_tool(self, name, args):
+        assert name == "stage_skill_file"
+        self.staged.append((args["filename"], args["size_bytes"]))
+        return {"status": 200, "body": {"staged_key": "staging/skill-files/dev/bot/%032d" % len(self.staged),
+                                        "put_url": "https://s3.example/put/%d" % len(self.staged)}}
+
+
+def test_a_file_too_large_to_ride_the_save_is_uploaded_and_named_by_its_key():
+    engine = "x = 1\n" * 20_000            # 120 KB
+    small = "# notes\n" * 100
+    skills = [{"id": "s", "files": [{"path": "engine/big.py", "content": engine, "enabled": True},
+                                    {"path": "references/a.md", "content": small}]}]
+    client, puts = _StageClient(), []
+    n = hook.stage_large_files(skills, client, "bot", "dev", put=lambda url, data, headers=None: puts.append((url, data)))
+    assert n == 1 and client.staged == [("big.py", len(engine.encode()))]
+    big, ref = skills[0]["files"]
+    assert "content" not in big and big["staged"] == {"key": "staging/skill-files/dev/bot/%032d" % 1,
+                                                       "size": len(engine.encode())}
+    assert big["enabled"] is True and big["path"] == "engine/big.py"
+    assert ref["content"] == small and puts == [("https://s3.example/put/1", engine.encode())]
+
+
+def test_the_largest_files_go_staged_while_the_inline_total_is_over_the_cap():
+    files = [{"path": "r/%d.md" % i, "content": "y" * 50_000} for i in range(4)]   # 200 KB inline in all
+    client = _StageClient()
+    hook.stage_large_files([{"id": "s", "files": files}], client, "bot", "dev", put=lambda *a, **k: None)
+    inline = sum(len(f["content"]) for f in files if "content" in f)
+    assert inline <= hook.STAGE_TOTAL_BYTES and len(client.staged) == 2
+
+
+def test_a_failed_upload_refuses_the_save_instead_of_sending_half(tmp_path):
+    skills = [{"id": "s", "files": [{"path": "engine/big.py", "content": "z" * 70_000}]}]
+
+    def fail(url, data, headers=None):
+        raise OSError("connection reset")
+    with pytest.raises(hook.StageError):
+        hook.stage_large_files(skills, _StageClient(), "bot", "dev", put=fail)
