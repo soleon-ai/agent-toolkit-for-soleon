@@ -18,6 +18,7 @@ Finds an agent's conversations by time and shows every turn and tool call in one
 
 1. list_trace_sessions(agent_slug, app_env, since_iso, limit) — each has a one-line desc; eval traffic is under user_namespace="__eval__"; errored conversations aren't listed here (use failures-check)
 2. get_trace_session(session_id) — even a one-question chat can be 500 KB+ (it holds the full prompt sent to the model); it will be saved to a file: read turns[].turn.status and steps[].label/status with a script. Read tool calls from steps of type tool; turn.toolsUsed is often empty
+3. "Why was it slow?" / "where did the time go?" — `python3 "$PLUGIN/bin/soleon_newest.py" "$PLUGIN/bin/soleon_run_timing.py" --session <sessionId> --server-url <the plugin's server>` (`$PLUGIN` = this plugin's root): per turn, the longest waits (stretches with no tool, code run or model call running) with the step before and after each, where the busy time went (busy steps can overlap, so the groups can add up to more than the turn), and LOCAL-ONLY slow steps. In a local run (channel `local`) a wait is the model thinking on this machine, and a workspace tool (`write_file`, `read_file`) is a round trip to Soleon that took over a second, which on Soleon runs inside the agent's container: say so, so a local timing is never taken for the platform's (2026-12-11, Flyer Builder: 30 note saves took 82.6 s locally, about 0.3 s each on Soleon)
 
 ## Check it worked
 
