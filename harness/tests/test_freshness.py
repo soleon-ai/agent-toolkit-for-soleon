@@ -62,10 +62,16 @@ def _start(data: Path, root: Path, source="startup", execpath=""):
     return fr.session_start(hook, data, root, {"CLAUDE_CODE_EXECPATH": execpath}, now=NOW)
 
 
-def _work(data, tools=None, opener=None, live=None, now=NOW, runs=()):
+def _work(data, tools=None, opener=None, live=None, now=NOW, runs=(), dead=None):
     return fr.work(data, SESSION, now=now, tools_reader=lambda _url: tools,
                    opener=opener or Opener("1.0.30"), live=live or (lambda _root: None),
-                   runs_reader=lambda: list(runs))
+                   runs_reader=lambda: list(runs), resolver=lambda _url: dead)
+
+
+@pytest.fixture(autouse=True)
+def _no_personal_settings(tmp_path, monkeypatch):
+    """The person's own ~/.claude/settings.json never reaches a test."""
+    monkeypatch.setattr(fr, "SETTINGS", tmp_path / "no-settings.json")
 
 
 def test_a_failed_daily_knowledge_base_refresh_is_said_once(tmp_path):
@@ -125,6 +131,18 @@ def test_the_server_is_the_plugin_setting_default_unless_mcp_json_names_one(tmp_
     prod = _plugin(tmp_path / "b", name="soleon-prod", url="https://mcp.oppizi.com/mcp")
     info = fr.plugin_info(prod)
     assert info["server"] == "https://mcp.oppizi.com/mcp" and info["kind"] == "generated"
+
+
+def test_the_server_url_the_person_set_wins_over_the_default(tmp_path, monkeypatch):
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"pluginConfigs": {
+        "soleon@agent-toolkit-for-soleon": {"options": {"server_url": "https://mcp-dev.soleon.ai/mcp"}},
+        "soleon-pluto@soleon-pluto": {"options": {"server_url": "https://elsewhere/mcp"}}}}), encoding="utf-8")
+    monkeypatch.setattr(fr, "SETTINGS", settings)
+    assert fr.plugin_info(_plugin(tmp_path / "a"))["server"] == "https://mcp-dev.soleon.ai/mcp"
+    # A copy whose .mcp.json names its server keeps it, whatever the settings say.
+    pluto = _plugin(tmp_path / "b", name="soleon-pluto", url="https://mcp-pluto.soleon.ai/mcp")
+    assert fr.plugin_info(pluto)["server"] == "https://mcp-pluto.soleon.ai/mcp"
 
 
 def test_a_cache_install_is_a_copy(tmp_path):
@@ -192,6 +210,47 @@ def test_an_unreadable_tool_list_says_nothing_and_keeps_the_baseline(tmp_path):
     _work(data, tools={"a": "1"})
     assert _work(data, tools=None) == []
     assert fr.load_state(data, SESSION)["tools"] == {"a": "1"}
+
+
+def test_a_server_name_that_does_not_exist_is_said_once(tmp_path):
+    """2026-12-11: a conversation started on mcp-dev.oppizi.com after dev moved to
+    soleon.ai failed every Soleon tool with ENOTFOUND, and nothing said why."""
+    data = tmp_path / "data"
+    _start(data, _copy_install(tmp_path))
+    said = _work(data, tools=None, dead="mcp-dev.oppizi.com")
+    assert said == [
+        "Soleon toolkit: this conversation's Soleon server https://mcp-dev.oppizi.com/mcp cannot be found "
+        "(mcp-dev.oppizi.com has no address), so every Soleon tool in it fails. A conversation reads the "
+        "address when it starts, from server_url in your Claude Code settings (else the plugin's default): "
+        "correct it there if it is wrong, then start a new conversation, because /reload-plugins keeps the "
+        "old address."]
+    assert _work(data, tools=None, dead="mcp-dev.oppizi.com") == []
+
+
+def test_a_server_that_answers_or_only_refuses_says_nothing_about_its_address(tmp_path):
+    data = tmp_path / "data"
+    _start(data, _copy_install(tmp_path))
+    asked = []
+    fr.work(data, SESSION, now=NOW, tools_reader=lambda _u: {"a": "1"}, opener=Opener("1.0.30"),
+            live=lambda _r: None, runs_reader=lambda: [], resolver=lambda u: asked.append(u))
+    assert asked == []                              # a tool list was read: no lookup at all
+    assert _work(data, tools=None, dead=None) == []  # signed out or down: not a dead name
+
+
+def test_only_a_failed_name_lookup_is_a_dead_host(monkeypatch):
+    import socket
+
+    def lookup(host, port):
+        if host == "gone.example":
+            raise socket.gaierror(11001, "getaddrinfo failed")
+        if host == "flaky.example":
+            raise OSError("network unreachable")
+        return [("ok",)]
+    monkeypatch.setattr(fr.socket, "getaddrinfo", lookup)
+    assert fr.unresolvable_host("https://gone.example/mcp") == "gone.example"
+    assert fr.unresolvable_host("https://flaky.example/mcp") is None
+    assert fr.unresolvable_host("https://here.example/mcp") is None
+    assert fr.unresolvable_host("not a url") is None
 
 
 def test_a_compact_keeps_the_tool_baseline_and_a_new_start_resets_it(tmp_path):
