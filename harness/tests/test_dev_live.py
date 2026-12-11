@@ -103,3 +103,51 @@ def test_sync_never_moves_a_checkout_it_could_lose_work_in(monkeypatch, state, s
     with pytest.raises(SystemExit) as exc:
         dev_live.sync(None)
     assert says in str(exc.value) and moved == []
+
+
+def test_an_env_copy_is_the_plugin_renamed_and_pointed_at_that_env(tmp_path):
+    """Dan, 2026-12-11: a copy for Pluto, so the main plugin stays on dev."""
+    target = dev_live.build_env_copy("pluto", tmp_path)
+    assert target == tmp_path / "plugins" / "soleon-pluto"
+    assert _files(target) == [f for f in _files(PLUGIN) if not f.startswith("hooks/")]
+
+    manifest = json.loads((target / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
+    assert manifest["name"] == "soleon-pluto"
+    assert manifest["userConfig"]["server_url"]["default"] == "https://mcp-pluto.soleon.ai/mcp"
+    mcp = json.loads((target / ".mcp.json").read_text(encoding="utf-8"))
+    assert {e["url"] for e in mcp["mcpServers"].values()} == {"https://mcp-pluto.soleon.ai/mcp"}
+
+    market = json.loads((tmp_path / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
+    assert market["name"] == "soleon-pluto"
+    assert market["plugins"] == [{"name": "soleon-pluto", "source": "./plugins/soleon-pluto",
+                                  "description": "Soleon plugin pointed at pluto"}]
+
+
+@pytest.mark.parametrize("env", ["dev", "prod", "Pluto", "a", "pluto/../x", ""])
+def test_no_env_copy_for_dev_prod_or_a_bad_name(tmp_path, env):
+    with pytest.raises(SystemExit):
+        dev_live.build_env_copy(env, tmp_path)
+    assert not (tmp_path / "plugins").exists()
+
+
+def test_sync_finds_the_env_copies_built_here_before(tmp_path):
+    for env in ("pluto", "sparta"):
+        dev_live.build_env_copy(env, tmp_path / ".claude" / "soleon-{}-marketplace".format(env))
+    dev_live.build_prod_copy(tmp_path / ".claude" / "soleon-prod-marketplace")
+    (tmp_path / ".claude" / "soleon-empty-marketplace").mkdir()
+    assert dev_live.env_copies_on_this_machine(tmp_path) == ["pluto", "sparta"]
+
+
+def test_the_installed_env_copy_is_refreshed_and_only_its_own(tmp_path):
+    built = dev_live.build_env_copy("pluto", tmp_path / "market")
+    cache = tmp_path / "cache"
+    pluto = cache / "soleon-pluto" / "soleon-pluto" / "1.0.39"
+    prod = cache / "soleon-prod" / "soleon-prod" / "1.0.39"
+    for p in (pluto, prod):
+        (p / "hooks").mkdir(parents=True)
+    installed = tmp_path / "installed_plugins.json"
+    installed.write_text(json.dumps({"version": 2, "plugins": {
+        "soleon-pluto@soleon-pluto": [{"scope": "user", "installPath": str(pluto)}],
+        "soleon-prod@soleon-prod": [{"scope": "user", "installPath": str(prod)}]}}), encoding="utf-8")
+    assert dev_live.refresh_installed(built, "soleon-pluto", installed, cache) == [str(pluto)]
+    assert _files(pluto) == _files(built) and (prod / "hooks").exists()
