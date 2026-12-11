@@ -38,10 +38,12 @@ server the `soleon` MCP tools you call below are connected to.
 `$DIR` = `.soleon/agents/<slug>` (project-relative; pass its ABSOLUTE path to
 the script).
 
-Every MCP tool below is on the `soleon` server; every call uses
-`app_env: "dev"` (drafts exist on dev only — the tools refuse anything else).
-Save each RAW tool result to disk with the Write tool exactly as returned
-(JSON), under the file named in the step.
+The pull reads the platform with the same sign-in as the `soleon` MCP tools,
+through one script, and every answer is saved exactly as the server gave it.
+Never retype a platform answer into a file: a real agent's answers run to
+hundreds of kilobytes (2026-12-11, Flyer Builder: draft 272 KB, skill files
+724 KB, tools 113 KB), Claude Code saves an answer that size to a file of its
+own, and a copy made by hand can drop characters.
 
 ## State machine — execute in order, follow failure branches exactly
 
@@ -56,102 +58,52 @@ Save each RAW tool result to disk with the Write tool exactly as returned
    the local copy with the platform state (local unsaved edits are lost;
    saved ones are already on the draft) and continue only on a clear yes.
 
-### Step 1 — Read the agent (four reads, no polling)
-1. `get_agent_draft(slug, app_env="dev")` → save to `$DIR/.pull/draft.json`.
-   The answer is `{agent: <flat editor document>, hasDraft, draftEtag?}`;
-   when `hasDraft` is false the document IS the published dev state rendered
-   in the editor shape (spec D4) and there is no `draftEtag`.
-   - `NOT_FOUND` / not visible → STOP: "no agent `<slug>` on dev that you can
-     open — check the slug with `list_agents`".
-2. `get_agent_config(slug, app_env="dev")` → `$DIR/.pull/config.json`
-   (deployed soul + config.json + schedules; the read-only baseline).
-3. `get_agent_skills(slug, app_env="dev", content_mode="files")` →
-   `$DIR/.pull/skills.json`. `"files"` returns each skill package file's text
-   from the deployed version: a draft lists a file it keeps unchanged by path
-   only, and a published read leaves out a file over 64 KB, so this is the only
-   source of their text. Materialize stops, naming the files, when a text file
-   has no text anywhere; a server that refuses `"files"` predates it and needs
-   the platform update first.
-4. `get_agent_channels(slug, app_env="dev")` → `$DIR/.pull/channels.json` (the
-   channels the agent is bound to on dev; Step 3 picks the one this local run
-   emulates).
+### Steps 1-4 — Read the agent (one script; may wait for a cold container)
+```
+python3 "$PLUGIN/bin/soleon_newest.py" $ASSETS/pull_agent.py fetch --slug <slug> --dir <abs $DIR> \
+  --server-url "$SOLEON_MCP_URL" --plugin-root "$PLUGIN" [--channel <c>]
+```
+Add `--channel <c>` only when the person, or the app driving the pull, named
+the channel this local run emulates. The script makes every read of a pull, in
+this order, and saves each answer as the server gave it:
+1. `get_agent_draft` → `$DIR/.pull/draft.json` (`{agent, hasDraft, draftEtag?}`;
+   with no draft the document IS the published dev state in the editor shape,
+   spec D4); `get_agent_config` → `.pull/config.json`;
+   `get_agent_skills(content_mode="files")` → `.pull/skills.json` (each skill
+   file's text from the deployed version: the only source for a file a draft
+   keeps by path, or one over 64 KB); `get_agent_channels` → `.pull/channels.json`.
+2. `sync_draft_test_chat`, then `list_agent_tools`, followed until it is done
+   (a cold container can take minutes, and the platform behaviour is to wait,
+   D14; the script says so once) and a large list downloaded whole →
+   `$DIR/tools.json`.
+3. The channel this local run emulates (below), what this server can give a
+   local run (`.pull/platform.json`: a prompt built for a channel, each turn's
+   start), then `get_agent_system_prompt` for that channel → `$DIR/prompt.json`:
+   the prompt the platform assembles for THIS user, which becomes the subagent
+   body UNCHANGED (D11), followed only by the transport's lines
+   (`routing_section`). Its paths stay the container's (`/mnt/workspace`,
+   `/app/agent-config/skills/...`): the local workspace server serves them.
+4. `get_agent_workspace_archive` → `.pull/workspace.json`, and its zip →
+   `.pull/workspace.zip` (an empty zip is normal: no memory built yet).
 
-### Step 2 — Registered tools (materializes the draft; may be slow)
-1. `sync_draft_test_chat(slug, app_env="dev")` — stages the draft (or the
-   published config) into the platform's test sandbox so the tool session
-   runs exactly what the editor shows. Expect `{synced: true, hasDraft}`.
-2. `list_agent_tools(slug, app_env="dev")`. The envelope is
-   `{state: "done"|"error"|"pending", call_id, op, session_id, result: {tools: [...]}}`.
-   - **`pending`** → the container is cold-starting. Call
-     `get_agent_tool_result(slug, app_env="dev", call_id)` about every 2 s
-     until `state` is `done` or `error`. NEVER give up on pending — a cold
-     container can take minutes; the platform behaviour is to wait (D14).
-     Tell the user once that the container is starting.
-   - **`error`** → STOP with the error-presentation rule (`error`, `detail`,
-     `next_action`). `connections_required` means the user must connect the
-     agent's integrations in Soleon first.
-   - **`done` with `result_url`** → the list is large (a big agent's list runs
-     to hundreds of thousands of characters). Do NOT write it yourself — a copy
-     made by hand can lose characters, and Claude Code may have saved the
-     answer to a file instead of showing it (then read the file's first lines:
-     `result_url` comes before `result`). Run
-     `python3 "$PLUGIN/bin/soleon_newest.py" $ASSETS/pull_agent.py fetch-result --url "<result_url>" --out $DIR/tools.json`.
-     The link lasts `result_url_expires_in_seconds`; on an expired-link error,
-     call `get_agent_tool_result(slug, app_env="dev", call_id)` for a fresh one
-     and run the script again.
-   - **`done`** (no `result_url`) → save the whole terminal envelope to
-     `$DIR/tools.json`. Each tool: `{name, description, inputSchema, approval,
-     kind: "external"|"workspace", subagentPair, serverId, serverName, upstreamTool}`.
-
-### Step 3 — The channel, then the assembled system prompt
-A person's turn on Soleon comes in on a channel (Slack, TalkJS, Soleon chat,
-lemlist, the API), and the prompt the agent gets depends on it: the invocation
-context, the channel's output-format section, the agent's memory. A local run
-emulates ONE of them.
-1. `python3 "$PLUGIN/bin/soleon_newest.py" $ASSETS/pull_agent.py default-channel --dir $DIR`
-   (add `--channel <c>` when the person, or the app driving the pull, named
-   one) → `{channel, ask, choices, bound, reason}`. **`ask` decides**: when it
-   is true there is no clear default (the agent is bound to several channel
-   types, or none), so ask the person which channel this local run emulates,
-   offering `choices` and saying which ones the agent is bound to (`bound`).
-   Never pick one silently. When it is false use `channel` and say why in the
-   report (`reason`).
-2. `python3 "$PLUGIN/bin/soleon_newest.py" $ASSETS/pull_agent.py platform-check --dir $DIR --server-url "$SOLEON_MCP_URL"`
-   → `{promptChannel, turnStart}` (also saved to `$DIR/.pull/platform.json`):
-   whether this server builds the prompt for a channel and answers each turn's
-   start (`get_agent_turn_start`). If it fails, apply the error-presentation
-   rule and run it once more; if it still fails, delete any old
-   `$DIR/.pull/platform.json`, call the prompt without `channel`, and say so in
-   the report (materialize then warns that this copy does not know what the
-   server can give it).
-3. `get_agent_system_prompt(slug, app_env="dev", channel=<channel>)` — pass
-   `channel` only when `promptChannel` is true (an older server has no such
-   parameter; materialize then says the prompt is the local channel's). Same pending/poll protocol
-as Step 2 → `result: {prompt, sections[], model, toolNames[]}`. Save the
-terminal envelope to `$DIR/prompt.json`. This is the prompt the platform
-assembles for THIS user (soul, user metadata, memory, skills, platform
-contract); it becomes the subagent body UNCHANGED (D11), followed only by the
-three lines the transport needs (`routing_section`). Its paths stay the
-container's (`/mnt/workspace`, `/app/agent-config/skills/...`): the local
-workspace server serves exactly those paths. An answer carrying `result_url` is fetched by the script,
-exactly as in Step 2, with `--out $DIR/prompt.json`. `unsupported_framework` → STOP: local emulation is for
-maverick agents.
-
-### Step 4 — Workspace snapshot
-`get_agent_workspace_archive(slug, app_env="dev")` → `{url, expiresInSeconds,
-namespace, prefix, files, bytes}` (save it to `$DIR/.pull/workspace.json`).
-Then download within 15 minutes:
-`python3 "$PLUGIN/bin/soleon_newest.py" $ASSETS/pull_agent.py download --url "<url>" --out $DIR/.pull/workspace.zip`
-- `files: 0` → an empty zip is normal (the user never built memory with this
-  agent); continue.
-- Download error mentioning an expired URL → call the tool again and retry
-  the download once.
-- An error naming a size cap → STOP and report it; the workspace is too large
-  to snapshot (the emulation can still run without it — offer to continue
-  with an empty `workspace/` only if the user says so).
+It prints one JSON line:
+- **`ask: "channel"`** → there is no clear default (the agent is bound to
+  several channel types, or none). Ask the person which channel this local run
+  emulates, offering `choices` and saying which ones the agent is bound to
+  (`bound`); never pick one silently. Then run the same command again with
+  `--channel <their choice> --after-reads`, which reads only steps 3-4.
+- **Otherwise** `{hasDraft, draftEtag, channel, channelReason, promptChannel,
+  tools, workspaceFiles, model, notes}`: say the channel and why
+  (`channelReason`) in the report, and every line of `notes` (the container
+  was starting; what the server could not tell it).
+- **Non-zero exit** → apply the error-presentation rule with its message: an
+  agent you cannot open ("check the slug with `list_agents`"); a platform error
+  (`connections_required` means the person must connect the agent's
+  integrations in Soleon first); `unsupported_framework` (local emulation is
+  for maverick agents). Nothing was materialized, so the old local copy stands.
 
 ### Step 5 — The local model (a question ONLY when there is a choice)
-Run `python3 "$PLUGIN/bin/soleon_newest.py" $ASSETS/pull_agent.py default-model --dir $DIR` →
+fetch's `model` answer (the same as `python3 "$PLUGIN/bin/soleon_newest.py" $ASSETS/pull_agent.py default-model --dir $DIR`) →
 `{platformModel, suggested, ask, warning, choices}`. **`ask` decides, and you
 never ask when it is false** — "this agent runs on
 `us.anthropic.claude-sonnet-5`, run it locally on sonnet?" is a question with
@@ -171,7 +123,7 @@ Only the aliases in `choices` are valid answers.
 ### Step 6 — Materialize
 ```
 python3 "$PLUGIN/bin/soleon_newest.py" $ASSETS/pull_agent.py materialize --slug <slug> --dir <abs $DIR> \
-  --server-url "$SOLEON_MCP_URL" --model <chosen> --plugin-root "$PLUGIN" --channel <channel from Step 3>
+  --server-url "$SOLEON_MCP_URL" --model <chosen> --plugin-root "$PLUGIN" --channel <the channel fetch used>
 ```
 Writes, under `$DIR`: `SOUL.md` (draft soul), `config.json` (the nested
 config.json a deploy of the draft would ship — the document's flat fields
@@ -206,8 +158,11 @@ assign → review → next decision until finish, bounded by the configured
 rounds and assignments; peer: bounded message rounds — approximately, not
 identically).
 - Non-zero exit → apply the error-presentation rule. A message naming a
-  missing/pending `tools.json` or `prompt.json` sends you back to Step 2/3;
-  anything else is yours to fix (re-check the saved JSON is the raw result).
+  missing/pending `tools.json` or `prompt.json` sends you back to the `fetch`
+  step; anything else is yours to fix.
+- Say every line of the summary's `warnings` in the report. One names skill
+  files the draft holds as uploads that no answer gives the text of: this
+  local copy does not have them, the platform runs them.
 
 ### Step 7 — Report
 From the script's JSON summary tell the user, in plain words:
