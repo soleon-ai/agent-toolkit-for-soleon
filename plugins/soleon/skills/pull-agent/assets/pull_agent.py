@@ -228,6 +228,19 @@ def fill_live_files(skills: List[Dict[str, Any]], live: Optional[Dict[str, Dict[
     return out
 
 
+def staged_files_missing(agent_dir: Path, skills: List[Dict[str, Any]]) -> List[str]:
+    """`<skill>/<path>` of each staged upload (a large file the draft holds by
+    its upload key, with no text) that is not on disk after the write."""
+    out = []
+    for skill in skills:
+        for f in skill.get("files") or []:
+            if isinstance(f, dict) and f.get("staged") is not None and not isinstance(f.get("content"), str):
+                rel = str(f.get("path") or "").lstrip("/")
+                if rel and not (agent_dir / "skills" / str(skill.get("id")) / rel).is_file():
+                    out.append("{}/{}".format(skill.get("id"), rel))
+    return out
+
+
 def _skills_of(document: Dict[str, Any], skills_env: Any) -> List[Dict[str, Any]]:
     if isinstance(document.get("skills"), list):
         return [s for s in document["skills"] if isinstance(s, dict) and s.get("id")]
@@ -879,6 +892,14 @@ def materialize(args: argparse.Namespace) -> int:
             "are in the prompt).")
     if prompt_result.get("memoryUnavailable"):
         warnings.append(str(prompt_result["memoryUnavailable"]))
+    unstaged = staged_files_missing(agent_dir, skills)
+    if unstaged:
+        # 2026-12-11: a fresh pull of Flyer Builder's draft had no engine/flyer_builder.py, the 447 KB engine
+        # the save hook had uploaded as a staged file, and nothing said so.
+        warnings.append(
+            "These skill files are uploads the draft holds but no answer the pull can read gives their text, so "
+            "this local copy does not have them: {}. The platform runs them; a local read of them fails until "
+            "the draft is deployed (or the copy that uploaded them is used).".format(", ".join(unstaged)))
     loop_cfg = config.get("loop") if isinstance(config, dict) and isinstance(config.get("loop"), dict) else {}
     if loop_cfg.get("liveThinking") == "on":
         # Checked 2026-12-01: Claude Code hands back the model's thinking blank (a signature only), with
@@ -1310,6 +1331,151 @@ def fetch_result(args: argparse.Namespace) -> int:
     return 0
 
 
+class FetchError(Exception):
+    """A platform read the pull cannot go on without: its message is the plain answer to show."""
+
+
+def _read(client, name: str, arguments: Dict[str, Any], is_platform_error, describe_error) -> Any:
+    envelope = client.call_tool(name, arguments)
+    if is_platform_error(envelope):
+        raise FetchError("{}: {}".format(name, describe_error(envelope)))
+    return envelope
+
+
+def _op(client, slug: str, name: str, extra: Optional[Dict[str, Any]], waiting: List[str]) -> Dict[str, Any]:
+    """A local-control read (tool list, system prompt) followed to its finished
+    envelope, a stored large result downloaded whole (result_url)."""
+    from soleon_mcp_client import await_control, describe_error, is_platform_error
+    envelope = _read(client, name, dict({"slug": slug, "app_env": "dev"}, **(extra or {})),
+                     is_platform_error, describe_error)
+
+    def said(_env: Dict[str, Any]) -> None:
+        if not waiting:
+            waiting.append("the agent's container was starting, so the pull waited for it")
+            sys.stderr.write("Soleon: the agent's container is starting; waiting for it.\n")
+            sys.stderr.flush()
+
+    envelope = await_control(client, slug, envelope, app_env="dev", on_wait=said)
+    if not isinstance(envelope, dict) or envelope.get("state") != "done":
+        raise FetchError("{}: {}".format(name, describe_error(envelope) if isinstance(envelope, dict) else envelope))
+    return envelope
+
+
+def fetch(args: argparse.Namespace, client_factory=None) -> int:
+    """Every platform read of a pull (Steps 1-4 of the skill), each answer saved
+    exactly as the server gave it.
+
+    The skill used to have Claude write each answer to its file by hand. That
+    holds for a small answer and fails for a real agent's: on 2026-12-11 the
+    Flyer Builder pull's answers ran 15 KB (config), 272 KB (draft), 724 KB
+    (skill files) and 113 KB (tools), Claude Code saved them to files of its
+    own, and a retyped copy can drop characters. A script that reads and writes
+    them cannot.
+
+    Stops with `ask: "channel"` (exit 0) when the channel this local run
+    emulates is the person's choice; run it again with `--channel <c>
+    --after-reads` to finish without reading the agent again."""
+    plugin_root = _plugin_root(args.plugin_root)
+    doc = _import_document_module(plugin_root)
+    import soleon_platform_offer as offer
+    from soleon_mcp_client import SoleonClientError, SoleonMcpClient, describe_error, is_platform_error
+    agent_dir = Path(args.dir)
+    pull_dir = agent_dir / doc.PULL_DIR
+    pull_dir.mkdir(parents=True, exist_ok=True)
+    slug = args.slug
+    key = {"slug": slug, "app_env": "dev"}
+    client = (client_factory or SoleonMcpClient)(args.server_url)
+    waiting: List[str] = []
+    try:
+        if not args.after_reads:
+            draft = _read(client, "get_agent_draft", key, is_platform_error, describe_error)
+            body = doc.unwrap(draft)
+            if not isinstance(body, dict) or not isinstance(body.get("agent"), dict):
+                raise FetchError("no agent {!r} on dev that you can open: check the slug with list_agents".format(slug))
+            config = _read(client, "get_agent_config", key, is_platform_error, describe_error)
+            skills = _read(client, "get_agent_skills", dict(key, content_mode="files"), is_platform_error, describe_error)
+            channels = _read(client, "get_agent_channels", key, is_platform_error, describe_error)
+            _read(client, "sync_draft_test_chat", key, is_platform_error, describe_error)
+            tools = _op(client, slug, "list_agent_tools", None, waiting)
+            doc.dump_json(pull_dir / "draft.json", draft)
+            doc.dump_json(pull_dir / "config.json", config)
+            doc.dump_json(pull_dir / "skills.json", skills)
+            doc.dump_json(pull_dir / "channels.json", channels)
+            doc.dump_json(agent_dir / "tools.json", tools)
+        recorded = None
+        if (agent_dir / doc.PULL_JSON).is_file():
+            recorded = doc.load_pull(agent_dir).get("channel")
+        bound = offer.bound_channel_types(_load_optional(doc, pull_dir / "channels.json"))
+        decision = channel_decision(bound, args.channel, recorded)
+        if decision["ask"]:
+            print(json.dumps(dict(decision, ask="channel", next=(
+                "ask the person which channel this local run emulates, then run fetch again with "
+                "--channel <c> --after-reads"))))
+            return 0
+        try:
+            support: Optional[Dict[str, bool]] = offer.support(client.list_tools())
+            doc.dump_json(pull_dir / offer.PLATFORM_FILE, support)
+        except SoleonClientError as exc:
+            support = None
+            (pull_dir / offer.PLATFORM_FILE).unlink(missing_ok=True)
+            waiting.append("could not read what this server offers a local run ({}), so the prompt was asked "
+                           "for without a channel".format(exc))
+        channel = decision["channel"]
+        prompt = _op(client, slug, "get_agent_system_prompt",
+                     {"channel": channel} if support and support.get("promptChannel") else None, waiting)
+        doc.dump_json(agent_dir / "prompt.json", prompt)
+        workspace = _read(client, "get_agent_workspace_archive", key, is_platform_error, describe_error)
+        doc.dump_json(pull_dir / "workspace.json", workspace)
+        ws = doc.unwrap(workspace) or {}
+        zip_path = pull_dir / "workspace.zip"
+        try:
+            files = _download_zip(str(ws.get("url") or ""), zip_path)
+        except SystemExit:
+            # The link lasts 15 minutes: one fresh link, once.
+            workspace = _read(client, "get_agent_workspace_archive", key, is_platform_error, describe_error)
+            doc.dump_json(pull_dir / "workspace.json", workspace)
+            files = _download_zip(str((doc.unwrap(workspace) or {}).get("url") or ""), zip_path)
+    except FetchError as exc:
+        raise SystemExit(str(exc))
+    except SoleonClientError as exc:
+        raise SystemExit("the platform could not be read: {}".format(exc))
+    body = _load_optional(doc, pull_dir / "draft.json") or {}
+    tools_env = _load_optional(doc, agent_dir / "tools.json")
+    print(json.dumps({
+        "slug": slug, "hasDraft": bool(body.get("hasDraft")), "draftEtag": body.get("draftEtag"),
+        "channel": channel, "channelReason": decision["reason"], "promptChannel": bool(support and support.get("promptChannel")),
+        "tools": len(_tools_of(tools_env)) if tools_env is not None else None, "workspaceFiles": files,
+        "model": json.loads(_capture(default_model, argparse.Namespace(dir=str(agent_dir), plugin_root=args.plugin_root))),
+        "notes": waiting,
+    }))
+    return 0
+
+
+def _download_zip(url: str, out: Path) -> int:
+    if not url:
+        raise SystemExit("the workspace answer carried no download link")
+    with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/zip, */*"}),
+                                timeout=300) as resp:
+        data = resp.read()
+    try:
+        names = zipfile.ZipFile(io.BytesIO(data)).namelist()
+    except zipfile.BadZipFile:
+        raise SystemExit("the workspace download is not a zip (the link may have expired)")
+    out.write_bytes(data)
+    return len([n for n in names if not n.endswith("/")])
+
+
+def _capture(fn, args: argparse.Namespace) -> str:
+    """What a command prints, as text (default_model prints its decision)."""
+    buf, real = io.StringIO(), sys.stdout
+    sys.stdout = buf
+    try:
+        fn(args)
+    finally:
+        sys.stdout = real
+    return buf.getvalue()
+
+
 def adopt_etag(args: argparse.Namespace) -> int:
     plugin_root = _plugin_root(args.plugin_root)
     doc = _import_document_module(plugin_root)
@@ -1365,6 +1531,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     fr.add_argument("--url", required=True)
     fr.add_argument("--out", required=True)
     fr.set_defaults(fn=fetch_result)
+    f = sub.add_parser("fetch", help="every platform read of a pull, each answer saved as the server gave it")
+    f.add_argument("--slug", required=True)
+    f.add_argument("--dir", required=True)
+    f.add_argument("--server-url", required=True)
+    f.add_argument("--plugin-root", default=None)
+    f.add_argument("--channel", default=None, choices=list(_CHANNEL_CHOICES),
+                   help="the channel this local run emulates, when the person or the app driving the pull named one")
+    f.add_argument("--after-reads", action="store_true",
+                   help="the agent was already read by the fetch that asked for the channel: read only the rest")
+    f.set_defaults(fn=fetch)
     a = sub.add_parser("adopt-etag")
     a.add_argument("--dir", required=True)
     a.add_argument("--plugin-root", default=None)
