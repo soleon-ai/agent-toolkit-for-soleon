@@ -51,6 +51,7 @@ from soleon_mcp_client import (  # noqa: E402
     ToolError,
     describe_error,
     is_platform_error,
+    person_of,
 )
 
 EXIT_OK = 0
@@ -252,6 +253,10 @@ def sync(agent_dir: Path, kind: str, detail: str, client_factory=SoleonMcpClient
         return EXIT_OK
 
     client = client_factory(server_url)
+    refused = doc.other_person(pull, person_of(client), "Saving {}".format(detail))
+    if refused:
+        _stderr(refused)
+        return EXIT_BLOCK
     if kind == "skill":
         try:
             staged = stage_large_files(changes.get("skills"), client, slug, app_env)
