@@ -360,6 +360,11 @@ def main(stream=None, client_factory=SoleonMcpClient, runner=subprocess.run) -> 
         return EXIT_OK
     if not (agent_dir / doc.PULL_JSON).is_file():
         return EXIT_OK  # not a pulled agent dir (no pull.json) — nothing to sync to
+    import soleon_owner
+    if not soleon_owner.acts_on(agent_dir):
+        # Pulled with another enabled copy of this plugin: that copy pushes the save. Pushed once per
+        # copy, the second push reported a false conflict (2026-11-22).
+        return EXIT_OK
     kind, detail = hit
     try:
         return sync(agent_dir, kind, detail, client_factory=client_factory, runner=runner)

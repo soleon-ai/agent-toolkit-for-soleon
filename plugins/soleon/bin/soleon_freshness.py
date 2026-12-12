@@ -183,17 +183,49 @@ def installed_copies(root: Path) -> List[str]:
         return []
 
 
+def _behind_main(repo: Path, commit: str) -> Optional[Dict[str, Any]]:
+    """How many origin/main commits `commit` lacks (merge-base distance), and
+    origin/main's tip. Fetched first; offline, the last fetched origin/main is
+    used, and None only when there is none or `commit` is unknown there."""
+    if _git(repo, "fetch", "--quiet", "origin", "main") is None:
+        _log("could not fetch origin/main for {}; using the last one fetched".format(repo))
+    tip = _git(repo, "rev-parse", "--short", "origin/main", timeout=5)
+    behind = _git(repo, "rev-list", "--count", "{}..origin/main".format(commit), timeout=5)
+    if not tip or behind is None or not behind.isdigit():
+        return None
+    return {"behind": int(behind), "tip": tip}
+
+
 def live_state(root: Path) -> Optional[Dict[str, Any]]:
     top = _git(root, "rev-parse", "--show-toplevel", timeout=5)
     if not top:
         return None
     branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD", timeout=5)
-    if _git(root, "fetch", "--quiet", "origin", "main") is None:
-        _log("could not fetch origin/main for {}".format(top))
+    found = _behind_main(root, "HEAD")
+    if found is None:
         return None
-    behind = _git(root, "rev-list", "--count", "HEAD..origin/main", timeout=5)
-    tip = _git(root, "rev-parse", "--short", "origin/main", timeout=5)
-    return {"top": top, "branch": branch, "behind": int(behind or 0), "tip": tip}
+    return {"top": top, "branch": branch, "behind": found["behind"], "tip": found["tip"]}
+
+
+#: dev_live.BUILT_FROM: the tree a generated copy was built from.
+BUILT_FROM = ".soleon-built-from.json"
+
+
+def generated_state(root: Path) -> Optional[Dict[str, Any]]:
+    """For a generated copy (dev_live.py): the checkout and commit it was built
+    from, and how far that commit is behind origin/main; None when the copy
+    records no source (built before it did) or its checkout is gone."""
+    try:
+        built = json.loads((root / BUILT_FROM).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    repo, commit = Path(str(built.get("repo") or "")), str(built.get("commit") or "")
+    if not commit or not str(built.get("repo") or "") or not repo.is_dir():
+        return None
+    found = _behind_main(repo, commit)
+    if found is None:
+        return None
+    return dict(found, repo=str(repo), commit=commit[:10], branch=str(built.get("branch") or ""))
 
 
 def server_tools(server: str, client_factory: Optional[Callable[..., Any]] = None) -> Optional[Dict[str, str]]:
@@ -264,18 +296,49 @@ def _names(names: List[str]) -> str:
 
 def plugin_advice(state: Dict[str, Any], data: Path, now: float,
                   opener: Callable[..., Any] = urllib.request.urlopen,
-                  live: Callable[[Path], Optional[Dict[str, Any]]] = live_state) -> Tuple[Optional[str], Optional[str]]:
-    """(advice, the key it is given once for) — or (None, None)."""
+                  live: Callable[[Path], Optional[Dict[str, Any]]] = live_state,
+                  generated: Callable[[Path], Optional[Dict[str, Any]]] = generated_state,
+                  ) -> Tuple[Optional[str], Optional[str]]:
+    """(advice, the key it is given once for) — or (None, None).
+
+    Every install kind is told when it lacks what origin/main has: a live
+    checkout on ANY branch (a development branch that has fallen behind runs
+    without main's fixes just the same: 2026-12-12, the live checkout sat on a
+    branch without the AHP-1477 fix for days, unannounced), and a generated
+    copy built from a tree origin/main has moved past."""
     plugin = state["plugin"]
     root = Path(plugin["root"])
     if plugin["kind"] == "live":
         info = live(root)
-        if not info or info["branch"] != "live" or info["behind"] <= 0:
-            return None, None  # a development branch is the developer's business
+        if not info or info["behind"] <= 0:
+            return None, None
         script = "/".join((info["top"], "harness", "dev_live.py"))  # the checkout's own script
-        return ("Soleon toolkit: your live checkout is {} commit(s) behind origin/main. Run "
-                "`python3 {} sync`, then /reload-plugins.".format(info["behind"], script),
-                "live:" + str(info["tip"]))
+        if info["branch"] == "live":
+            fix = "Run `python3 {} sync`, then /reload-plugins.".format(script)
+        else:
+            fix = ("It is on branch {}: merge origin/main into it (`git -C {} merge origin/main`), then "
+                   "/reload-plugins.".format(info["branch"], info["top"]))
+        return ("Soleon toolkit: your live checkout is {} commit(s) behind origin/main. {}".format(
+            info["behind"], fix), "live:" + str(info["tip"]))
+    if plugin["kind"] == "generated":
+        built = generated(root)
+        if built is not None:
+            if built["behind"] <= 0:
+                return None, None
+            script = "/".join((built["repo"].replace("\\", "/"), "harness", "dev_live.py"))
+            return ("Soleon toolkit: the {} copy this session runs was built from {} ({}), {} commit(s) behind "
+                    "origin/main. Bring that checkout up to origin/main, run `python3 {} copies`, then "
+                    "/reload-plugins.".format(plugin["name"], built["commit"], built["branch"] or "no branch",
+                                              built["behind"], script),
+                    "generated:" + str(built["tip"]))
+        # A copy that records no source (built before copies did): its version against the published one.
+        latest = latest_published(data, now, opener)
+        if latest and vkey(latest) > vkey(plugin["version"]):
+            return ("Soleon toolkit {} is published; the {} copy this session runs is {}. Rebuild it from an "
+                    "up-to-date checkout (`python3 {} copies` there), then /reload-plugins.".format(
+                        latest, plugin["name"], plugin["version"], "/".join(("harness", "dev_live.py"))),
+                    "generated:" + latest)
+        return None, None
     if plugin["kind"] != "copy":
         return None, None
     latest = latest_published(data, now, opener)
@@ -349,7 +412,8 @@ def work(data: Path, session: str, now: Optional[float] = None,
          tools_reader: Callable[[str], Optional[Dict[str, str]]] = server_tools,
          opener: Callable[..., Any] = urllib.request.urlopen,
          live: Callable[[Path], Optional[Dict[str, Any]]] = live_state,
-         runs_reader: Callable[[], List[Dict[str, Any]]] = refresh_runs) -> List[str]:
+         runs_reader: Callable[[], List[Dict[str, Any]]] = refresh_runs,
+         generated: Callable[[Path], Optional[Dict[str, Any]]] = generated_state) -> List[str]:
     """One round of checks; returns (and leaves for the next prompt) any advice."""
     now = time.time() if now is None else now
     lock = data / "fresh-{}.lock".format(session)
@@ -371,7 +435,7 @@ def work(data: Path, session: str, now: Optional[float] = None,
                 if said:
                     lines.append(said)
                     state["tools"] = current  # once per change: the next diff starts here
-        checks = [plugin_advice(state, data, now, opener, live) + ("plugin",),
+        checks = [plugin_advice(state, data, now, opener, live, generated) + ("plugin",),
                   build_advice(state) + ("build",)]
         checks += [advice + ("kbrefresh:" + kb,) for kb, advice in refresh_advice(state, runs)]
         for advice, key, slot in checks:

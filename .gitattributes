@@ -1,0 +1,2 @@
+# Shell scripts run under sh: a Windows checkout's CRLF breaks them (the production ask hook then never asks).
+*.sh text eol=lf

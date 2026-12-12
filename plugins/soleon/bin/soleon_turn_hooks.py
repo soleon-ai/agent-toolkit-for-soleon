@@ -97,6 +97,9 @@ def agent_dir_of(hook: Dict[str, Any]) -> Optional[Path]:
     candidate = Path(cwd) / ".soleon" / "agents" / agent_type
     if not (candidate / "pull.json").is_file():
         return None
+    import soleon_owner
+    if not soleon_owner.acts_on(candidate):
+        return None  # pulled with another enabled copy of this plugin: that copy's hook records the turn
     return candidate
 
 
@@ -188,7 +191,9 @@ def capture(hook: Dict[str, Any], now=None) -> int:
                          "toolUseId": hook.get("tool_use_id") if isinstance(hook.get("tool_use_id"), str) else None})
     try:
         if (agents / target / "pull.json").is_file():
-            (agents / target / REQUEST_FILE).write_text(record, encoding="utf-8")
+            import soleon_owner
+            if soleon_owner.acts_on(agents / target):  # once, by the copy the agent was pulled with
+                (agents / target / REQUEST_FILE).write_text(record, encoding="utf-8")
         if hook.get("tool_name") == "SendMessage":
             # A message to a running or finished agent names it by its name or its agent id.
             (cwd / ".soleon" / REQUESTS_DIR).mkdir(parents=True, exist_ok=True)
@@ -332,8 +337,22 @@ MISSES_NOTE = ("this local run misses the platform's per-turn [Turn start] note 
                "Controls")
 
 
+#: The person's request rides each platform tool call of the turn (`request`), at most this long.
+REQUEST_ARG_MAX = 12_000
+
+
+def turn_budget(result: Dict[str, Any]) -> Optional[int]:
+    """The turn's WORKING budget from a turn-start answer: `budget.workingBudget`
+    (the shape the platform stamps on its TURN row), or a top-level
+    `workingBudget`. None when the answer carries neither (servers before it)."""
+    block = result.get("budget") if isinstance(result.get("budget"), dict) else result
+    raw = block.get("workingBudget")
+    return int(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0 else None
+
+
 def turn_start_context(agent_dir: Path, hook: Dict[str, Any], turn: str, now: float,
-                       client_factory=SoleonMcpClient) -> Tuple[List[str], List[str]]:
+                       client_factory=SoleonMcpClient, info: Optional[Dict[str, Any]] = None
+                       ) -> Tuple[List[str], List[str]]:
     """What the platform's loop adds at the start of this turn (get_agent_turn_start): `(context, messages)`.
     `context` goes to the agent after its request, as a live turn adds it: the turn's Turn Controls note
     (when the pull leaves them to each turn) and its [Turn start] note. `messages` are for the person, never
@@ -363,6 +382,8 @@ def turn_start_context(agent_dir: Path, hook: Dict[str, Any], turn: str, now: fl
     request, history, cut = request_and_history(agent_dir, hook, now)
     if request is None:
         return fallback, ["Soleon: {}'s request for this run could not be read, so {}.".format(display, MISSES_NOTE)]
+    if info is not None:
+        info["request"] = request
     args: Dict[str, Any] = {"slug": slug, "app_env": str(pull.get("appEnv") or "dev"), "request": request,
                             "history": history, "turn": turn,
                             "conversation": ConversationTracker(str(agent_dir / ".local-conversation.json")).current()}
@@ -403,6 +424,8 @@ def turn_start_context(agent_dir: Path, hook: Dict[str, Any], turn: str, now: fl
         detail = describe_error(envelope) if isinstance(envelope, dict) else str(envelope)
         return fallback, ["Soleon: this turn's start failed on the platform ({}), so {}.".format(detail, MISSES_NOTE)]
     result = envelope["result"]
+    if info is not None and turn_budget(result) is not None:
+        info["workingBudget"] = turn_budget(result)
     context: List[str] = []
     messages: List[str] = []
     if cut:
@@ -459,6 +482,24 @@ def _server_lacks_turn_start(client) -> bool:
         return False
 
 
+def _write_turn_file(agent_dir: Path, record: Dict[str, Any]) -> None:
+    """Rewrite the turn file whole (its readers never see half of it)."""
+    path = agent_dir / TURN_FILE_NAME
+    tmp = path.with_name("{}.{}.tmp".format(path.name, os.getpid()))
+    try:
+        tmp.write_text(json.dumps(record), encoding="utf-8")
+        for attempt in range(20):
+            try:
+                os.replace(str(tmp), str(path))
+                return
+            except PermissionError:  # Windows: a reader has it open for milliseconds
+                if attempt == 19:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
+    except OSError as exc:
+        _stderr("soleon: could not record the turn's request: {}".format(exc))
+
+
 def start(hook: Dict[str, Any], now=None, out=None, client_factory=SoleonMcpClient) -> int:
     agent_dir = agent_dir_of(hook)
     if agent_dir is None:
@@ -477,11 +518,21 @@ def start(hook: Dict[str, Any], now=None, out=None, client_factory=SoleonMcpClie
     context = [sent_at_line(datetime.fromtimestamp(now(), timezone.utc), agent_time_zone(agent_dir))]
     # Then what the platform's loop adds at the start of the turn for this request (its [Turn start] note and
     # the turn's Turn Controls); what cannot be had is said to the person, never made up.
+    info: Dict[str, Any] = {}
     try:
-        extra, messages = turn_start_context(agent_dir, hook, record["turn"], now(), client_factory)
+        extra, messages = turn_start_context(agent_dir, hook, record["turn"], now(), client_factory, info)
     except Exception as exc:  # noqa: BLE001 — the run still starts, and the person is told why the note is missing
         extra, messages = default_controls(agent_dir), ["Soleon: this turn's start could not be read ({}: {}), so {}.".format(
             type(exc).__name__, exc, MISSES_NOTE)]
+    if info:
+        # The turn's request (sent with each platform tool call as `request`, so the platform judges a write
+        # against what the person asked, as it does on a live turn) and its working budget (the message
+        # budget's line for this turn, soleon_message_budget.budget_of) go beside the turn id.
+        if isinstance(info.get("request"), str):
+            record["request"] = info["request"][:REQUEST_ARG_MAX]
+        if info.get("workingBudget"):
+            record["workingBudget"] = info["workingBudget"]
+        _write_turn_file(agent_dir, record)
     context += extra
     output: Dict[str, Any] = {"hookSpecificOutput": {"hookEventName": "SubagentStart",
                                                      "additionalContext": "\n\n".join(context)}}

@@ -62,7 +62,9 @@ def parse_arguments(raw: Optional[str]) -> Dict[str, Any]:
 
 
 def list_tools(client: SoleonMcpClient) -> List[Dict[str, Any]]:
-    """The server's tools/list answer for this sign-in."""
+    """The server's tools/list answer for this sign-in (a sleeping environment is waited for)."""
+    if hasattr(client, "list_tools"):
+        return client.list_tools()
     token = client._resolve_token()
     rpc = client._post({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}, token)
     result = rpc.get("result") if isinstance(rpc, dict) else None

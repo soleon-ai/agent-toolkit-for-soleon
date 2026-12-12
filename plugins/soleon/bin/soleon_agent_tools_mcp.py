@@ -85,11 +85,26 @@ POLL_INTERVAL_S = 1.5
 #: interval), so a silent stall shows where it is blocked.
 SLOW_CALL_DUMP_S = 90
 
-#: Claude Code moves any MCP result over ~50k chars into a file and hands the model only a preview, and an
-#: integration helper has no tool to open that file: an 84k-char Drive meeting note reached the Soleon
-#: Product Manager's helper as "saved it to a local file I have no tool to open" (2026-11-04). A longer
-#: text result is served in pages instead, the way the platform's own read_tool_result does.
-RESULT_PAGE_CHARS = 30_000
+#: Claude Code moves an MCP text result over 50,000 characters (or MAX_MCP_OUTPUT_TOKENS, 25,000 tokens) into
+#: a file and hands the model only its path, and an integration helper has no tool to open that file: an
+#: 84k-char Drive meeting note reached the Soleon Product Manager's helper as "saved it to a local file I
+#: have no tool to open" (2026-11-04). A longer text result is served in pages instead, the way the
+#: platform's own read_tool_result does. A page is as long as Soleon's own read (128,000 characters): at
+#: 30,000 the local agent re-read a 32,407-byte skill file in two parts that the platform agent reads in one
+#: (flyer-builder, 2026-12-12). Every tool these servers list raises Claude Code's limit for its own results
+#: to RESULT_META_CHARS (`_meta["anthropic/maxResultSizeChars"]`, code.claude.com/docs/en/mcp.md "Raise the
+#: limit for a specific tool": used for text whatever MAX_MCP_OUTPUT_TOKENS is, up to 500,000), so a page
+#: and its notes pass whole.
+RESULT_PAGE_CHARS = 128_000
+RESULT_SIZE_META_KEY = "anthropic/maxResultSizeChars"
+RESULT_META_CHARS = 150_000
+
+
+def with_result_size(tool: Dict[str, Any]) -> Dict[str, Any]:
+    """A listed tool whose results Claude Code keeps inline up to RESULT_META_CHARS."""
+    meta = dict(tool.get("_meta") or {}) if isinstance(tool.get("_meta"), dict) else {}
+    meta[RESULT_SIZE_META_KEY] = RESULT_META_CHARS
+    return dict(tool, _meta=meta)
 #: Added to a local helper's platform prompt: that prompt lists only the integration's tools and says not to
 #: chain reads across turns, so a helper given the first page of a long meeting note reported it "truncated"
 #: and stopped (2026-11-04).
@@ -464,8 +479,10 @@ class TurnTracker:
     """
 
     def __init__(self, path: Optional[str], now=None, process_started_at: Optional[float] = None,
-                 fixed: Optional[str] = None):
+                 fixed: Optional[str] = None, request_path: Optional[str] = None):
         self.path = path
+        #: Where a fixed turn's request is read (a worker's server is told its turn, not its file).
+        self._request_path = request_path
         self._now = now or __import__("time").time
         self._started = process_started_at if process_started_at is not None else self._now()
         #: A local worker's server is TOLD its turn (`--turn`): it starts
@@ -511,6 +528,100 @@ class TurnTracker:
             _write_json_atomic(self.path, data)
         except OSError as exc:
             _log("could not persist the turn id: {}".format(exc))
+
+    def request(self) -> Optional[str]:
+        """The person's request this turn started with, as the turn's start hook
+        recorded it beside the turn id (soleon_turn_hooks.start), or None."""
+        turn = self.current()
+        data = self._load() if self.path else _read_json_file(self._request_path)
+        data = data if isinstance(data, dict) else {}
+        text = data.get("request")
+        if data.get("turn") != turn or not isinstance(text, str) or not text.strip():
+            return None
+        return text[:REQUEST_ARG_MAX]
+
+
+def _read_json_file(path: Optional[str]) -> Any:
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+#: soleon_turn_hooks.REQUEST_ARG_MAX: the request a platform tool call carries, at most this long.
+REQUEST_ARG_MAX = 12_000
+#: The platform tools a local call goes through; each takes `request` once the server lists it.
+REQUEST_TOOLS = ("call_agent_tool", "call_agent_tools", "call_approved_agent_tool")
+#: How long a recorded answer to "which of them take `request`" stands before it is read again.
+REQUEST_SUPPORT_TTL_S = 6 * 3600.0
+
+
+class RequestSupport:
+    """Which platform call tools take the person's `request` (the server lists
+    it in their input schema). Without it the platform sees no request, and
+    every write of a local run was flagged "Unrequested changes" (2026-12-12).
+    A server that does not list it is never sent it.
+
+    Read from the pull's record (`.pull/platform.json` `callRequest`), and
+    when that is missing or older than REQUEST_SUPPORT_TTL_S, from the
+    server's tool list on a background thread, recorded for the next run: the
+    calls made before it answers go without the request, never wait."""
+
+    def __init__(self, agent_dir: Optional[str], client: Any, now=None):
+        self._path = os.path.join(agent_dir, ".pull", "platform.json") if agent_dir else None
+        self._now = now or time.time
+        self._tools: Optional[List[str]] = None
+        record = self._load()
+        if isinstance(record.get("callRequest"), list) and \
+                self._now() - float(record.get("callRequestCheckedAt") or 0) < REQUEST_SUPPORT_TTL_S:
+            self._tools = [str(t) for t in record["callRequest"]]
+        elif client is not None and hasattr(client, "list_tools") and self._path:
+            threading.Thread(target=self._read, args=(client,), daemon=True, name="soleon-request-support").start()
+
+    def _load(self) -> Dict[str, Any]:
+        if not self._path:
+            return {}
+        try:
+            with open(self._path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _read(self, client: Any) -> None:
+        try:
+            tools = client.list_tools()
+        except Exception as exc:  # noqa: BLE001 — unknown support only means no request is sent
+            _log("could not read which call tools take the request ({}); sending none".format(type(exc).__name__))
+            return
+        found = request_tools_of(tools)
+        record = self._load()
+        record["callRequest"] = found
+        record["callRequestCheckedAt"] = self._now()
+        try:
+            os.makedirs(os.path.dirname(self._path), exist_ok=True)
+            _write_json_atomic(self._path, record)
+        except OSError as exc:
+            _log("could not record which call tools take the request: {}".format(exc))
+        self._tools = found
+
+    def takes(self, tool: str) -> bool:
+        return bool(self._tools) and tool in self._tools
+
+
+def request_tools_of(tools: List[Dict[str, Any]]) -> List[str]:
+    """The REQUEST_TOOLS whose listed input schema has a `request` property."""
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict) or t.get("name") not in REQUEST_TOOLS:
+            continue
+        schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
+        if isinstance(schema.get("properties"), dict) and "request" in schema["properties"]:
+            out.append(str(t["name"]))
+    return sorted(out)
 
 
 def local_worker_of(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1442,6 +1553,8 @@ class AgentToolsServer:
         #: The step's platform calls go to Soleon as one request, which runs
         #: them together in one turn (soleon_parallel.PlatformBatcher).
         self._batcher = soleon_parallel.PlatformBatcher(self._send_one, self._send_batch, log=_log)
+        #: Which platform call tools take the person's request (RequestSupport).
+        self.request_support = RequestSupport(agent_dir, client)
         soleon_parallel.register_errors(MissingTokenError, AuthError, ToolError, TransportError)
 
     def _follow(self, envelope: Any, what: str) -> Any:
@@ -1454,14 +1567,25 @@ class AgentToolsServer:
             answer_models=self.local_model.answer if self.local_model is not None else None,
         )
 
+    def _wire(self, tool: str, call: Dict[str, Any]) -> Dict[str, Any]:
+        """The call as `tool` takes it: the turn's request (`_request`) goes as `request` only when the
+        server lists it for that tool."""
+        wire = {k: v for k, v in call.items() if k != "_request"}
+        if call.get("_request") and self.request_support.takes(tool):
+            wire["request"] = call["_request"]
+        return wire
+
     def _send_one(self, call: Dict[str, Any]) -> Any:
-        return self._follow(self.client.call_tool("call_agent_tool", call), str(call.get("name")))
+        return self._follow(self.client.call_tool("call_agent_tool", self._wire("call_agent_tool", call)),
+                            str(call.get("name")))
 
     def _send_batch(self, calls: List[Dict[str, Any]]) -> Any:
         first = calls[0]
         body = {"slug": first["slug"], "app_env": first["app_env"],
                 "calls": [{"name": c["name"], "args": c["args"]} for c in calls],
                 "conversation": first.get("conversation"), "turn": first.get("turn")}
+        if first.get("_request") and self.request_support.takes("call_agent_tools"):
+            body["request"] = first["_request"]
         try:
             envelope = self.client.call_tool("call_agent_tools", body)
         except ToolError as exc:
@@ -1482,8 +1606,8 @@ class AgentToolsServer:
     def listed(self) -> List[Dict[str, Any]]:
         """`tools/list`: every tool marked to run alongside the step's other
         calls, as on Soleon, except one that needs the person's approval."""
-        return [t if self._platform_name.get(t["name"], t["name"]) in self._gated
-                else soleon_parallel.mark_concurrent(t) for t in self.published]
+        return [with_result_size(t if self._platform_name.get(t["name"], t["name"]) in self._gated
+                                 else soleon_parallel.mark_concurrent(t)) for t in self.published]
 
     def _slow_watch(self, start: bool) -> None:
         """The slow-call stack dump (SLOW_CALL_DUMP_S) is one timer per
@@ -1720,11 +1844,14 @@ class AgentToolsServer:
                 "turn": self.turn.current(),
                 **extraction_args(self.extraction_path),
             }
+            request = self.turn.request()
+            if request:
+                call["_request"] = request  # sent as `request` where the server takes it (_wire)
             if approved:
                 # AHP-1477 G4: an approved call runs alone on its own tool (scope
                 # agent.approve); call_agent_tool and the call_agent_tools batch
                 # carry no approval and refuse a tool marked "requires approval".
-                envelope = self._follow(self.client.call_tool(APPROVED_TOOL, call), name)
+                envelope = self._follow(self.client.call_tool(APPROVED_TOOL, self._wire(APPROVED_TOOL, call)), name)
             else:
                 envelope = self._batcher.run(call)
         except MissingTokenError as exc:
@@ -1959,7 +2086,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     tracker = ConversationTracker(os.path.join(agent_dir, ".local-conversation.json"))
     # The turn id lives there too: written by the SubagentStart hook for this
     # run, read by the SubagentStop hook when it records the prompt + answer.
-    turn = TurnTracker(None, fixed=args.turn) if args.turn else TurnTracker(os.path.join(agent_dir, TURN_FILE_NAME))
+    turn = (TurnTracker(None, fixed=args.turn, request_path=os.path.join(agent_dir, TURN_FILE_NAME)) if args.turn
+            else TurnTracker(os.path.join(agent_dir, TURN_FILE_NAME)))
     workers = None
     model = args.model or _pulled_model(agent_dir)
     # Every server answers its code runs' model calls locally — the agent's

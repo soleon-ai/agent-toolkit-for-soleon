@@ -87,8 +87,33 @@ def _stderr(msg: str) -> None:
 # The setting, the state, the files handed over
 # ---------------------------------------------------------------------------
 
+#: Set by whatever drives a local run, as a channel request opts in to progress messages on Soleon
+#: (the HTTP channel's `soleon_progress: true`): "1" asks for them, "0" does not.
+PROGRESS_ENV = "SOLEON_PROGRESS"
+#: soleon_activity.ENV: present when an app drives the run (it names the app's activity feed).
+DRIVER_ENV = "SOLEON_ACTIVITY"
+
+
+def opted_in(env: Optional[Dict[str, str]] = None) -> bool:
+    """Whether this run asks for progress messages. On Soleon's HTTP channel they
+    are made only for a request that opts in (`soleon_progress`), so an app
+    that does not ask gets none; a local run asked the platform at every step
+    anyway, 98 decisions for one Flyer Studio request that made none on Soleon
+    (2026-12-12). SOLEON_PROGRESS decides when it is set ("1", "true", "on" or
+    "yes" ask). Unset: a run an app drives (SOLEON_ACTIVITY set) did not ask;
+    an interactive session with no driver keeps the agent's setting."""
+    env = os.environ if env is None else env
+    value = env.get(PROGRESS_ENV)
+    if value is not None and value.strip() != "":
+        return value.strip().lower() in ("1", "true", "on", "yes")
+    return not env.get(DRIVER_ENV)
+
+
 def setting(agent_dir: Path) -> Dict[str, str]:
-    """The pulled config's `loop.progressMessages`, or `{}` when off."""
+    """The pulled config's `loop.progressMessages`, or `{}` when off — or when
+    this run did not ask for progress messages (`opted_in`)."""
+    if not opted_in():
+        return {}
     try:
         config = json.loads((agent_dir / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):

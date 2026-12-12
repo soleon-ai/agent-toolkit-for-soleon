@@ -36,10 +36,12 @@ The ledger (`<agent dir>/.local-budget.json`) holds each live message's state
 The budget a local run works to is Soleon's WORKING budget at its most: the
 Per Message Token Budget scaled by the agent's effort ceiling (`working_budget`;
 a Swift ceiling gives 60%), the level Soleon raises a turn's soft budget to
-once. Not mirrored: Soleon can lower the wind-down point for a simple request
-(its per-turn "soft budget" comes from a complexity estimate this run cannot
-reproduce), so a local run never refuses what Soleon would allow, and winds
-down where the biggest Soleon turn would.
+once. Soleon also lowers a turn's line for a simpler request (its per-turn
+"soft budget", from a complexity estimate of the request): when the platform's
+turn start answers that working budget for the request (`budget.workingBudget`),
+the turn's line is that one (`turn_working_budget`), exactly Soleon's. A
+server whose turn start does not carry it leaves the line at the most a Soleon
+turn may spend; the toolkit never estimates the complexity itself.
 
 Hooks:
     python3 soleon_message_budget.py agent-pretool          # plugin PreToolUse
@@ -147,7 +149,25 @@ def budget_of(agent_dir: Path) -> int:
         config = json.loads((agent_dir / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return DEFAULT_LIMIT
-    return working_budget(config)
+    most = working_budget(config)
+    if most <= 0:
+        return most
+    return turn_working_budget(agent_dir) or most
+
+
+def turn_working_budget(agent_dir: Path) -> Optional[int]:
+    """THIS turn's working budget as Soleon computed it for the request, when the
+    turn's start answered it (soleon_turn_hooks.start records `workingBudget`
+    in the turn file): Soleon scales the budget by the request's complexity
+    too, so a simple request winds down earlier there (2026-12-12, flyer-builder:
+    Soleon 990,000 for a "complex" request at 0.75, the local run 1,320,000).
+    None when the platform's turn start did not carry it."""
+    try:
+        record = json.loads((agent_dir / TURN_FILE_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = record.get("workingBudget") if isinstance(record, dict) else None
+    return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else None
 
 
 #: shared/effort_contract.py STOPS / DEFAULT, and shared/token_budget.py
@@ -625,6 +645,9 @@ def _pulled_agent_of(hook: Dict[str, Any]) -> Optional[Tuple[Path, bool]]:
     candidate = Path(hook.get("cwd") or os.getcwd()) / ".soleon" / "agents" / slug
     if not slug or not (candidate / "pull.json").is_file():
         return None
+    import soleon_owner
+    if not soleon_owner.acts_on(candidate):
+        return None  # pulled with another enabled copy of this plugin: its hook counts this call
     return candidate, bool(sep)
 
 

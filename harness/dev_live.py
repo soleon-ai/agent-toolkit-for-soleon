@@ -4,6 +4,7 @@
     python3 harness/dev_live.py sync          # fast-forward to origin/main, rebuild the prod copy
     python3 harness/dev_live.py prod-copy     # rebuild the prod copy only
     python3 harness/dev_live.py env-copy --env pluto   # build soleon-pluto, pointed at mcp-pluto.soleon.ai
+    python3 harness/dev_live.py copies        # rebuild every copy on this machine from this checkout, any branch
     python3 harness/dev_live.py status        # what is live, and how far behind origin/main
 
 The live loop (CLAUDE.md, "Developing the toolkit"): the `agent-toolkit-for-soleon` marketplace is
@@ -27,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -56,17 +58,18 @@ def plugin_version(plugin: Path = PLUGIN) -> str:
 
 
 #: An env copy is named `soleon-{env}` and talks to that env's toolkit server, so
-#: one person can work on dev (the main plugin) and their own env side by side
-#: without re-pointing the main plugin for every session (Dan, 2026-12-11: a
-#: copy for Pluto). `dev` is the main plugin itself and `prod` has its own copy.
+#: one person can work on dev and their own env side by side without
+#: re-pointing the main plugin for every session (Dan, 2026-12-11: a copy for
+#: Pluto). `prod` has its own copy (`prod-copy`). A `dev` copy (`soleon-dev`)
+#: exists for a machine that runs the copies with the main plugin switched off.
 _ENV_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,19}[a-z0-9]$")
-_NOT_ENV_COPIES = ("dev", "prod")
+_NOT_ENV_COPIES = ("prod",)
 
 
 def env_copy_name(env: str) -> str:
     if not _ENV_RE.match(env) or env in _NOT_ENV_COPIES:
-        raise SystemExit("no env copy for {!r}: dev is the main plugin, prod is `prod-copy`, and an env "
-                         "name is lowercase letters, digits and hyphens".format(env))
+        raise SystemExit("no env copy for {!r}: prod is `prod-copy`, and an env name is lowercase "
+                         "letters, digits and hyphens".format(env))
     return "soleon-" + env
 
 
@@ -102,19 +105,67 @@ def build_env_copy(env: str, dest: Optional[Path] = None, plugin: Path = PLUGIN)
                       "{} copy ({})".format(env, env_url(env)), env, plugin)
 
 
+#: The tool-name prefix Claude Code gives the main plugin's Soleon tools
+#: (`mcp__plugin_<plugin>_<server>__<tool>`). A copy's tools carry its own name,
+#: so the files that name tools (the production ask hook's matcher and script,
+#: the knowledge-base refresh's allowed tools) are rewritten for the copy.
+MAIN_TOOL_PREFIX = "mcp__plugin_soleon_soleon"
+_RENAMED_DIRS = ("hooks", "bin")
+#: Where a copy records the tree it was built from (bin/soleon_freshness.py reads it).
+BUILT_FROM = ".soleon-built-from.json"
+
+
+def tool_prefix(name: str) -> str:
+    return "mcp__plugin_{}_soleon".format(name)
+
+
+def _source_of(plugin: Path) -> dict:
+    """The checkout a copy is built from: its folder, commit and branch (empty
+    when it is not a git checkout). Uncommitted changes are recorded as such."""
+    repo = plugin.resolve().parents[1]
+    out = {"repo": str(repo), "commit": "", "branch": "", "dirty": False}
+    try:
+        def run(*args: str) -> str:
+            proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=20)
+            return proc.stdout.strip() if proc.returncode == 0 else ""
+        out["commit"] = run("rev-parse", "HEAD")
+        out["branch"] = run("rev-parse", "--abbrev-ref", "HEAD")
+        out["dirty"] = bool(run("status", "--porcelain", "--", str(plugin)))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return out
+
+
 def build_copy(dest: Path, name: str, url: str, described: str, pointed_at: str,
                plugin: Path = PLUGIN) -> Path:
     """Write `dest` as a one-plugin marketplace holding `name`: the plugin files
-    verbatim, with only its name, description and server pointed at `url`."""
+    verbatim, with only its name, description, server and own tool names changed.
+
+    The copy keeps the hooks. They used to be dropped, on the view that the main
+    plugin's hooks serve every pulled agent (2026-11-20: with both installed,
+    every save was pushed twice); but with the main plugin switched off only the
+    one copy that still had hooks ran them, and its Agent hook moved every pulled
+    agent onto itself (2026-12-12: flyer-builder, pulled with soleon-pluto, ran
+    on dev). Each copy's hooks now act only on the agents pulled with that copy
+    (bin/soleon_owner.py), so several copies enabled together act once each."""
     target = dest / "plugins" / name
     if target.exists():
         shutil.rmtree(target)
     shutil.copytree(plugin, target, ignore=_IGNORE)
-    # No hooks: they act on every agent pulled into a project, whichever
-    # server it came from, so with both plugins installed every save under
-    # .soleon/ was pushed twice and every pulled agent re-pointed at this
-    # copy (2026-11-20). The main plugin's hooks serve them all.
-    shutil.rmtree(target / "hooks", ignore_errors=True)
+    for folder in _RENAMED_DIRS:
+        for path in sorted((target / folder).rglob("*")):
+            if not path.is_file() or path.suffix not in (".py", ".sh", ".json"):
+                continue
+            text = path.read_bytes().decode("utf-8")
+            new = text.replace(MAIN_TOOL_PREFIX + "_", tool_prefix(name) + "_")
+            new = new.replace('"{}"'.format(MAIN_TOOL_PREFIX), '"{}"'.format(tool_prefix(name)))
+            if path.suffix == ".sh":
+                new = new.replace("\r\n", "\n")  # a Windows checkout's CRLF breaks `sh` (the hook then never asks)
+                # The production hook's off switch is read from the plugin's own settings entry.
+                new = new.replace('"soleon@agent-toolkit-for-soleon"', '"{0}@{0}"'.format(name))
+            if new != text:
+                path.write_bytes(new.encode("utf-8"))
+    (target / BUILT_FROM).write_text(json.dumps(_source_of(plugin), indent=2) + "\n", encoding="utf-8")
 
     manifest_path = target / ".claude-plugin" / "plugin.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -150,36 +201,82 @@ def refresh_installed_prod(built: Path, installed: Path = INSTALLED_PLUGINS,
     return refresh_installed(built, PROD_NAME, installed, cache)
 
 
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _now_iso() -> str:
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
 def refresh_installed(built: Path, name: str, installed: Path = INSTALLED_PLUGINS,
                       cache: Path = PLUGIN_CACHE) -> List[str]:
-    """Copy the freshly built prod copy over the copy Claude Code actually runs.
+    """Install the freshly built copy as the one Claude Code actually runs.
 
     Claude Code runs a plugin from its install cache
-    (`~/.claude/plugins/cache/soleon-prod/soleon-prod/<version>`), copied when
-    the plugin was installed or its version changed. The prod copy keeps the
-    main plugin's version, so a rebuild with the same version never reached
-    the cache: the 1.0.31 copy installed on 2026-11-20 kept the hooks the
-    generator had stopped writing, and every save under .soleon/ was pushed
-    twice, the second push reporting a false conflict (2026-11-22). Returns
-    the cache folders refreshed (only ones inside the plugin cache)."""
+    (`~/.claude/plugins/cache/<market>/<name>/<version>`), copied when the
+    plugin was installed or its version changed, and records that folder and
+    version in installed_plugins.json. A rebuild that never reached the cache
+    left the 1.0.31 prod copy with hooks the generator had stopped writing
+    (2026-11-22). Refilling the recorded folder in place fixed that but kept the
+    old version's NAME: the cache's `soleon-pluto/1.0.38` held 1.0.39 and
+    `soleon-prod/1.0.31` held 1.0.38 (2026-12-12), so a newer version beside
+    it (soleon_newest.py), the freshness check and a person reading the folder
+    were all told the wrong version.
+
+    So the copy goes to `<cache>/<market>/<name>/<its version>`, every record of
+    the plugin is pointed there (installPath, version, lastUpdated), and the
+    folder a record named before is removed once nothing names it, only when it
+    is inside the plugin cache. A session started from the old folder runs its
+    hooks from there until /reload-plugins; the tool servers of a pulled agent
+    start through soleon_newest.py, which picks the newest version beside it.
+    Returns the cache folders written."""
     try:
         data = json.loads(installed.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
-    entries = (data.get("plugins") or {}).get("{0}@{0}".format(name))
-    refreshed = []
-    for entry in entries if isinstance(entries, list) else [entries]:
-        path = Path(str((entry or {}).get("installPath") or ""))
-        try:
-            path.resolve().relative_to(cache.resolve())
-        except (OSError, ValueError):
-            continue  # never touch a folder outside Claude Code's plugin cache
-        if not path.is_dir() or path.resolve() == built.resolve():
+    plugins = data.get("plugins") if isinstance(data.get("plugins"), dict) else {}
+    key = "{0}@{0}".format(name)
+    entries = plugins.get(key)
+    entries = entries if isinstance(entries, list) else [entries]
+    version = plugin_version(built)
+    written: List[str] = []
+    old: List[Path] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
             continue
-        shutil.rmtree(path)
-        shutil.copytree(built, path, ignore=_IGNORE)
-        refreshed.append(str(path))
-    return refreshed
+        path = Path(str(entry.get("installPath") or ""))
+        if not str(entry.get("installPath") or "") or not _inside(path, cache):
+            continue  # never touch a folder outside Claude Code's plugin cache
+        target = path.parent / version
+        if target.resolve() == built.resolve():
+            continue
+        if str(target) not in written:
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(built, target, ignore=_IGNORE)
+            written.append(str(target))
+        if path.resolve() != target.resolve():
+            old.append(path)
+        entry["installPath"] = str(target)
+        entry["version"] = version
+        entry["lastUpdated"] = _now_iso()
+    if not written:
+        return []
+    tmp = installed.with_name(installed.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(str(tmp), str(installed))
+    still_named = {Path(str(e.get("installPath"))).resolve() for v in plugins.values()
+                   for e in (v if isinstance(v, list) else [v]) if isinstance(e, dict) and e.get("installPath")}
+    for path in old:
+        if path.is_dir() and _inside(path, cache) and path.resolve() not in still_named:
+            shutil.rmtree(path, ignore_errors=True)
+    return written
 
 
 def status() -> dict:
@@ -222,9 +319,22 @@ def env_copy(env: str) -> dict:
             "installed_refreshed": refresh_installed(built, env_copy_name(env))}
 
 
+def copies(prod_dir: Optional[Path]) -> dict:
+    """Rebuild every copy on this machine (the prod copy and each env copy)
+    from this checkout as it is, on whatever branch, and refresh what Claude
+    Code runs. `sync` does the same after moving a `live` checkout."""
+    out: dict = {"version": plugin_version()}
+    if prod_dir is not None and (prod_dir / ".claude-plugin" / "marketplace.json").is_file():
+        built = build_prod_copy(prod_dir)
+        out["prod_copy"] = str(built)
+        out["prod_installed_refreshed"] = refresh_installed_prod(built)
+    out["env_copies"] = [env_copy(env) for env in env_copies_on_this_machine()]
+    return out
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("command", choices=("sync", "prod-copy", "env-copy", "status"))
+    ap.add_argument("command", choices=("sync", "prod-copy", "env-copy", "copies", "status"))
     ap.add_argument("--prod-dir", type=Path, default=DEFAULT_PROD_DIR,
                     help="where the prod copy's marketplace lives (default: %(default)s)")
     ap.add_argument("--no-prod-copy", action="store_true", help="sync: skip the prod copy")
@@ -242,6 +352,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         built = build_prod_copy(opts.prod_dir)
         result = {"prod_copy": str(built), "version": plugin_version(),
                   "prod_installed_refreshed": refresh_installed_prod(built)}
+    elif opts.command == "copies":
+        result = copies(None if opts.no_prod_copy else opts.prod_dir)
     else:
         result = sync(None if opts.no_prod_copy else opts.prod_dir)
     print(json.dumps(result, indent=2))
