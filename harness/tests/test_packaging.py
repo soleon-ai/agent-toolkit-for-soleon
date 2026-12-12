@@ -75,6 +75,8 @@ STDLIB_OK = {
     "dataclasses", "functools", "textwrap", "difflib",
     # the local message budget (bin/soleon_message_budget.py)
     "contextlib", "fcntl", "msvcrt", "shlex",
+    # the session's process past a venv launcher on Windows (bin/soleon_parallel.session_pid)
+    "ctypes",
     # the slow-call stack dump in bin/soleon_agent_tools_mcp.py
     "faulthandler",
     # the "Sent at:" line in the agent's own time zone (bin/soleon_turn_hooks.py; stdlib since 3.9)

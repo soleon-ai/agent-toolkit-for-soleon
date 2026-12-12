@@ -231,6 +231,58 @@ def test_support_is_read_from_the_server_once_and_recorded(tmp_path):
     assert shim.RequestSupport(str(agent_dir), quiet).takes("call_agent_tool")
 
 
+def _platform_files_server(tmp_path, turn=None):
+    """The workspace server's platform file tools, built as its main() builds them, for a pulled agent whose
+    pull recorded that Soleon takes the request."""
+    import argparse
+    agent_dir = tmp_path / ".soleon" / "agents" / SLUG
+    (agent_dir / "workspace").mkdir(parents=True)
+    (agent_dir / ".pull").mkdir()
+    (agent_dir / ".pull" / "platform.json").write_text(json.dumps(
+        {"callRequest": list(shim.REQUEST_TOOLS), "callRequestCheckedAt": time.time()}), encoding="utf-8")
+    _turn_file(agent_dir)
+    args = argparse.Namespace(root=str(agent_dir / "workspace"), slug=SLUG, server_url="https://x/mcp",
+                              credentials=str(tmp_path / "none.json"), app_env="dev", turn=turn)
+    server = ws_mod._platform_file_tools(args)
+    server.client = _Client()
+    return server
+
+
+def test_the_workspace_servers_writes_carry_the_request_when_they_go_by_themselves(tmp_path):
+    """2026-12-12, flyer-builder on Pluto: all 35 write_file calls reached Soleon with no request. The
+    workspace server's file tools were built without the agent's folder, so they never learned Soleon takes
+    it, and with no broker reachable (below) every write went by itself."""
+    server = _platform_files_server(tmp_path)
+    assert not __import__("os").path.exists(shim.soleon_parallel.broker_file(str(tmp_path / ".soleon" / "agents"
+                                                                                  / SLUG)))
+    out = server.call("write_file", {"path": "studio/notes/001.json", "content": "{}"})
+    assert not out.get("isError"), out
+    (name, sent), = server.client.calls
+    assert name == "call_agent_tool" and sent["name"] == "write_file"
+    assert sent["request"] == "Make a summer flyer for Lyon" and "_request" not in sent
+
+
+def test_a_workers_file_tools_carry_the_turns_request(tmp_path):
+    server = _platform_files_server(tmp_path, turn="t1")
+    server.call("write_file", {"path": "a.txt", "content": "x"})
+    (_name, sent), = server.client.calls
+    assert sent["turn"] == "t1" and sent["request"] == "Make a summer flyer for Lyon"
+
+
+def test_both_servers_find_one_broker_past_a_venv_launcher():
+    """Windows runs a venv's Scripts\\python.exe as a launcher whose CHILD is the interpreter, so each of the
+    agent's two servers had its own launcher as parent, the broker file names never matched, and the
+    workspace server's calls never joined the agent server's batch (or its request support)."""
+    import os
+    par = shim.soleon_parallel
+    me = os.getppid()
+    table = {me: (900, "python.exe"), 900: (800, "claude.exe"), 800: (1, "Code.exe")}
+    assert par.session_pid(table) == 900
+    assert par.session_pid({me: (900, "claude.exe")}) == me  # a parent that is no launcher is the session
+    assert par.session_pid({}) == me
+    assert par.session_pid({me: (950, "py.exe"), 950: (900, "PYTHON.EXE"), 900: (1, "claude.exe")}) == 900
+
+
 def test_unknown_support_sends_no_request_and_never_waits(tmp_path):
     agent_dir = tmp_path / "agent"
     agent_dir.mkdir()

@@ -833,13 +833,20 @@ def _platform_file_tools(args: Any):
     agent_dir = os.path.dirname(os.path.abspath(args.root))
     entries = [{"name": n, "kind": "external", "description": "", "inputSchema": t["inputSchema"]}
                for t in TOOLS for n in [t["name"]]]
-    turn = (tools_mcp.TurnTracker(None, fixed=args.turn) if args.turn
-            else tools_mcp.TurnTracker(os.path.join(agent_dir, tools_mcp.TURN_FILE_NAME)))
+    turn_file = os.path.join(agent_dir, tools_mcp.TURN_FILE_NAME)
+    turn = (tools_mcp.TurnTracker(None, fixed=args.turn, request_path=turn_file) if args.turn
+            else tools_mcp.TurnTracker(turn_file))
+    client = SoleonMcpClient(args.server_url, credentials_path=args.credentials)
     server = tools_mcp.AgentToolsServer(
-        args.slug, entries, SoleonMcpClient(args.server_url, credentials_path=args.credentials),
+        args.slug, entries, client,
         app_env=args.app_env, page_results=False,
         conversation=tools_mcp.ConversationTracker(os.path.join(agent_dir, ".local-conversation.json")),
         turn=turn)
+    # The person's request goes with this server's calls too (write_file, edit_file …), where Soleon takes it:
+    # without the agent's folder this server never knew that Soleon takes it, and every write of a local
+    # run was flagged "Unrequested changes" (2026-12-12, flyer-builder: 35 of 35 writes). Its writes go
+    # by themselves whenever the agent-tools server's broker cannot be reached.
+    server.request_support = tools_mcp.RequestSupport(agent_dir, client)
     if not args.turn:
         # The agent's own file server: its platform calls join the agent-tools server's batch through the
         # session's broker, so a step that writes a note and fetches a page is one request (soleon_parallel.py).

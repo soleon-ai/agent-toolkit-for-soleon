@@ -25,7 +25,7 @@ import json
 import os
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 #: The platform's fan-out per effort stop (effort.py STOPS / _TOOL_FANOUT_LIMIT).
 FANOUT = {"swift": 2, "balanced": 4, "thorough": 6, "exhaustive": 8}
@@ -450,7 +450,71 @@ def batch_refused(text: str) -> bool:
 
 def broker_file(agent_dir: str, parent: Optional[int] = None) -> str:
     """Where the broker of THIS Claude Code session (the servers' common parent) is announced."""
-    return os.path.join(agent_dir, ".batch-broker-{}.json".format(os.getppid() if parent is None else parent))
+    return os.path.join(agent_dir, ".batch-broker-{}.json".format(session_pid() if parent is None else parent))
+
+
+#: Process images that start Python on Windows and stay alive as the interpreter's parent: a virtual
+#: environment's Scripts\python.exe is a redirector that runs the base interpreter as its CHILD, and the
+#: `py` launcher does the same.
+_LAUNCHERS = ("python.exe", "pythonw.exe", "python3.exe", "py.exe", "pyw.exe")
+_SESSION_PID: List[int] = []
+
+
+def session_pid(processes: Optional[Dict[int, Tuple[int, str]]] = None) -> int:
+    """The process both of a session's tool servers descend from: the parent, past any Python launcher.
+
+    Each server of an agent started from a venv's python.exe on Windows has its OWN launcher process as
+    its parent, so `os.getppid()` differed between the two, the workspace server never found the agent
+    server's broker, and the two batched alone (2026-12-12, Dan's machine: the venv launcher sat between
+    Claude Code and each server). `processes`: pid -> (parent pid, image name), read from Windows when
+    not given; elsewhere the parent is the session."""
+    pid = os.getppid()
+    if processes is None:
+        if os.name != "nt":
+            return pid
+        if _SESSION_PID:
+            return _SESSION_PID[0]  # a process's ancestors do not change: one snapshot per process
+        _SESSION_PID.append(session_pid(_windows_processes()))
+        return _SESSION_PID[0]
+    for _hop in range(4):
+        entry = processes.get(pid)
+        if entry is None or entry[1].lower() not in _LAUNCHERS or not entry[0]:
+            return pid
+        pid = entry[0]
+    return pid
+
+
+def _windows_processes() -> Dict[int, Tuple[int, str]]:
+    """pid -> (parent pid, image name) of every process (Toolhelp snapshot); {} when it cannot be read."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                        ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                        ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                        ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                        ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return {}
+        out: Dict[int, Tuple[int, str]] = {}
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                out[int(entry.th32ProcessID)] = (int(entry.th32ParentProcessID), str(entry.szExeFile))
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
+        return out
+    except Exception:  # noqa: BLE001 — unreadable: the parent stands, as before
+        return {}
 
 
 #: The exception classes a broker call may raise, by name, re-raised as the same class on the other side.
