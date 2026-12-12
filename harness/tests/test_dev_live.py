@@ -117,6 +117,29 @@ def test_the_installed_copy_goes_under_its_own_version_and_the_record_follows(tm
     assert not (fresh / "leftover.txt").exists()
 
 
+def test_a_retired_folder_forwards_an_open_sessions_hooks_to_the_new_version(tmp_path):
+    """A session open on the old folder keeps its hook list: its hooks must still run, from the new
+    version, never fail on a missing file (a PreToolUse hook exiting 2 blocks the tool call)."""
+    import subprocess
+    import sys
+    built = dev_live.build_env_copy("pluto", tmp_path / "market")
+    cache = tmp_path / "cache"
+    old = cache / "soleon-pluto" / "soleon-pluto" / "1.0.38"
+    import shutil
+    shutil.copytree(built, old)
+    (old / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": "soleon-pluto", "version": "1.0.38"}),
+                                                       encoding="utf-8")
+    (old / "bin" / "probe.py").write_text("print('old')\n", encoding="utf-8")
+    dev_live.refresh_installed(built, "soleon-pluto", _installed(tmp_path, old, name="soleon-pluto",
+                                                                  version="1.0.38"), cache)
+    assert _files(old) == sorted(dev_live.RETIRED_KEEP)
+    fresh = cache / "soleon-pluto" / "soleon-pluto" / dev_live.plugin_version(built)
+    (fresh / "bin" / "probe.py").write_text("print('new')\n", encoding="utf-8")
+    ran = subprocess.run([sys.executable, str(old / "bin" / "soleon_newest.py"), str(old / "bin" / "probe.py")],
+                         capture_output=True, text=True, timeout=30)
+    assert ran.returncode == 0 and ran.stdout.strip() == "new", ran.stderr
+
+
 def test_an_old_folder_another_record_still_names_is_kept(tmp_path):
     built = dev_live.build_prod_copy(tmp_path / "market")
     cache = tmp_path / "cache"

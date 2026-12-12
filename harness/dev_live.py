@@ -232,9 +232,9 @@ def refresh_installed(built: Path, name: str, installed: Path = INSTALLED_PLUGIN
     So the copy goes to `<cache>/<market>/<name>/<its version>`, every record of
     the plugin is pointed there (installPath, version, lastUpdated), and the
     folder a record named before is removed once nothing names it, only when it
-    is inside the plugin cache. A session started from the old folder runs its
-    hooks from there until /reload-plugins; the tool servers of a pulled agent
-    start through soleon_newest.py, which picks the newest version beside it.
+    is inside the plugin cache: emptied down to its manifest and launcher
+    (`retire`), so a session still open on it forwards every hook to the new
+    version instead of failing (and blocking) until /reload-plugins.
     Returns the cache folders written."""
     try:
         data = json.loads(installed.read_text(encoding="utf-8"))
@@ -275,8 +275,38 @@ def refresh_installed(built: Path, name: str, installed: Path = INSTALLED_PLUGIN
                    for e in (v if isinstance(v, list) else [v]) if isinstance(e, dict) and e.get("installPath")}
     for path in old:
         if path.is_dir() and _inside(path, cache) and path.resolve() not in still_named:
-            shutil.rmtree(path, ignore_errors=True)
+            retire(path, Path(written[0]))
     return written
+
+
+#: What a retired version folder keeps: its manifest (which marks it as a version folder) and the
+#: launcher every hook of a session started from it runs through. Claude Code reads a session's hook
+#: list once, so a session open while its folder was emptied would run `python <old>/bin/soleon_newest.py
+#: <old>/bin/<script>` against a missing file, and a PreToolUse hook that exits 2 BLOCKS the tool call.
+#: The launcher forwards to the same script in the newest version beside it (soleon_newest.py).
+RETIRED_KEEP = (".claude-plugin/plugin.json", "bin/soleon_newest.py")
+
+
+def retire(path: Path, current: Path) -> None:
+    """Empty a stale version folder down to RETIRED_KEEP (the launcher taken from `current`)."""
+    for item in sorted(path.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        rel = item.relative_to(path).as_posix()
+        if item.is_dir():
+            try:
+                item.rmdir()  # only once empty
+            except OSError:
+                pass
+        elif rel not in RETIRED_KEEP:
+            try:
+                item.unlink()
+            except OSError:
+                pass
+    if not any(p.is_file() for p in path.rglob("*")):
+        shutil.rmtree(path, ignore_errors=True)  # nothing a session could still run from it
+        return
+    launcher = current / "bin" / "soleon_newest.py"
+    if launcher.is_file() and (path / "bin").is_dir():
+        shutil.copyfile(str(launcher), str(path / "bin" / "soleon_newest.py"))
 
 
 def status() -> dict:
