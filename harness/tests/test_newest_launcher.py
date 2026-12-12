@@ -12,6 +12,13 @@ from pathlib import Path
 from _local_emulation_fixtures import BIN, PLUGIN
 
 LAUNCHER = BIN / "soleon_newest.py"
+
+#: The one hook that does not start through the launcher: the production-tier
+#: ask (AHP-1477 WP-H) is a safety gate written in POSIX shell so that it never
+#: depends on Python being present. The launcher runs only Python, so this hook
+#: runs from the version the session started with; Claude Code reads the hook
+#: list at session start anyway. Nothing else may join this set.
+SHELL_ONLY_HOOKS = ('sh "${CLAUDE_PLUGIN_ROOT}/hooks/soleon_ask_before_production.sh"',)
 SCRIPT = (
     "import json, os, sys\n"
     "from pathlib import Path\n"
@@ -82,7 +89,9 @@ def test_a_source_checkout_runs_the_script_as_given(tmp_path):
 def test_every_hook_and_pulled_tool_server_starts_through_the_launcher():
     hooks = (PLUGIN / "hooks" / "hooks.json").read_text(encoding="utf-8")
     commands = [h["command"] for group in json.loads(hooks)["hooks"].values() for entry in group for h in entry["hooks"]]
-    assert commands and all("/bin/soleon_newest.py" in c for c in commands)
+    assert set(SHELL_ONLY_HOOKS) <= set(commands)
+    rest = [c for c in commands if c not in SHELL_ONLY_HOOKS]
+    assert rest and all("/bin/soleon_newest.py" in c for c in rest)
     pull = (PLUGIN / "skills" / "pull-agent" / "assets" / "pull_agent.py").read_text(encoding="utf-8")
     assert "[newest, ws_py," in pull and "[newest, tools_py," in pull
     for skill in ("create-agent", "deploy-agent", "pull-agent", "pull-knowledge-base"):

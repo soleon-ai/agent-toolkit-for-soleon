@@ -24,7 +24,7 @@ Asks the questions that decide how a new Soleon agent must be built (what type i
 
 1. Say which Soleon system the plugin is connected to (the server URL in the plugin settings): real production agents live on the production system
 2. list_agents(app_env="prod") and list_agents(app_env="dev") — is there already an agent for this job, or one to copy? Its channels field shows where each already answers
-3. list_ideas() — is there already a ticket?
+3. list_tickets() — is there already a ticket?
 4. Admins only: list_custom_mcp_servers(app_env) and list_knowledge_bases(app_env="dev") — pieces it could reuse, and would then share
 5. Show what you found, propose the agent type from the table, then ask the questions one group at a time in plain words; record "not sure yet" rather than guessing
 6. Save the answers as agent-profile.md in the working folder
@@ -150,4 +150,4 @@ Guess an answer, or start building before the person has confirmed the profile.
 - Many reads are platform-admin only. If a tool refuses you, ask an admin; and an empty list of failures or conversations means "none" only for admins.
 - Name an agent by its display name and slug, with a link to it in Soleon.
 
-Tools: `list_agents`, `list_ideas`, `list_custom_mcp_servers`, `list_knowledge_bases`
+Tools: `list_agents`, `list_tickets`, `list_custom_mcp_servers`, `list_knowledge_bases`
