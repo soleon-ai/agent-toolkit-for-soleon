@@ -39,7 +39,7 @@ from typing import List, Optional
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "plugins" / "soleon"
 LIVE_BRANCH = "live"
-PROD_URL = "https://mcp.oppizi.com/mcp"
+PROD_URL = "https://mcp.soleon.ai/mcp"
 PROD_NAME = "soleon-prod"
 DEFAULT_PROD_DIR = Path.home() / ".claude" / "soleon-prod-marketplace"
 #: Never copied into the prod copy: bytecode and editor droppings.
@@ -95,7 +95,7 @@ def env_copies_on_this_machine(home: Optional[Path] = None) -> List[str]:
 def build_prod_copy(dest: Path, plugin: Path = PLUGIN) -> Path:
     """Write `dest` as a one-plugin marketplace holding `soleon-prod`: the plugin
     files verbatim, with only its name, description and server pointed at prod."""
-    return build_copy(dest, PROD_NAME, PROD_URL, "PROD copy (soleon.oppizi.com)", "PROD", plugin)
+    return build_copy(dest, PROD_NAME, PROD_URL, "PROD copy (app.soleon.ai)", "PROD", plugin)
 
 
 def build_env_copy(env: str, dest: Optional[Path] = None, plugin: Path = PLUGIN) -> Path:

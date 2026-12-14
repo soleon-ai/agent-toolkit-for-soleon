@@ -122,9 +122,9 @@ def test_the_newest_build_is_the_highest_installed_for_the_same_platform(tmp_pat
 
 def test_the_server_is_the_plugin_setting_default_unless_mcp_json_names_one(tmp_path):
     assert fr.plugin_info(_plugin(tmp_path / "a"))["server"] == "https://mcp-dev.oppizi.com/mcp"
-    prod = _plugin(tmp_path / "b", name="soleon-prod", url="https://mcp.oppizi.com/mcp")
+    prod = _plugin(tmp_path / "b", name="soleon-prod", url="https://mcp.soleon.ai/mcp")
     info = fr.plugin_info(prod)
-    assert info["server"] == "https://mcp.oppizi.com/mcp" and info["kind"] == "generated"
+    assert info["server"] == "https://mcp.soleon.ai/mcp" and info["kind"] == "generated"
 
 
 def test_a_cache_install_is_a_copy(tmp_path):
@@ -201,7 +201,7 @@ def test_a_generated_copy_built_from_a_tree_behind_origin_main_is_told_once(tmp_
 
 def test_a_generated_copy_with_no_recorded_source_is_compared_by_version(tmp_path):
     data = tmp_path / "data"
-    prod = _plugin(tmp_path / "prod", name="soleon-prod", url="https://mcp.oppizi.com/mcp")
+    prod = _plugin(tmp_path / "prod", name="soleon-prod", url="https://mcp.soleon.ai/mcp")
     _start(data, prod)
     said = _work(data, opener=Opener("9.9.9"), generated=lambda _r: None)
     assert len(said) == 1 and "Soleon toolkit 9.9.9 is published; the soleon-prod copy" in said[0]
@@ -281,7 +281,7 @@ def test_an_old_claude_code_build_is_told_to_reload_the_window_once(tmp_path):
 
 def test_the_generated_prod_copy_leaves_the_build_to_the_main_plugin(tmp_path):
     data = tmp_path / "data"
-    prod = _plugin(tmp_path / "prod", name="soleon-prod", url="https://mcp.oppizi.com/mcp")
+    prod = _plugin(tmp_path / "prod", name="soleon-prod", url="https://mcp.soleon.ai/mcp")
     _start(data, prod, execpath=_extensions(tmp_path, "2.1.319", "2.1.328"))
     current = {"repo": "C:/x", "commit": "abc", "branch": "main", "behind": 0, "tip": "abc"}
     assert _work(data, opener=Opener("9.9.9"), generated=lambda _r: current) == []

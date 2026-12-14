@@ -583,8 +583,8 @@ def test_the_link_follows_the_server_the_toolkit_is_talking_to():
     """The SPA host and the MCP host are the same env under two names. A toolkit
     pointed at prod handing out a dev link would send the person to another
     deployment entirely."""
-    prod = ca.soleon_links("https://mcp.oppizi.com/mcp", "investor-inbox")
-    assert prod["agent"].startswith("https://soleon.oppizi.com/agents/investor-inbox/edit")
+    prod = ca.soleon_links("https://mcp.soleon.ai/mcp", "investor-inbox")
+    assert prod["agent"].startswith("https://app.soleon.ai/agents/investor-inbox/edit")
     branch = ca.soleon_links("https://mcp-ahp-889.oppizi.com/mcp", "x")
     assert branch["agents"].startswith("https://soleon-ahp-889.oppizi.com/agents")
     # The base domain is a parameter of the platform's own rule (client installs
