@@ -444,7 +444,7 @@ reconnects:
 ```
 python3 bin/soleon_call.py --list --grep knowledge
 python3 bin/soleon_call.py search_knowledge_base '{"kb_id": "2ebb3c747a88", "query": "delete order"}'
-python3 bin/soleon_call.py get_agent @args.json --server-url https://mcp.oppizi.com/mcp
+python3 bin/soleon_call.py get_agent @args.json --server-url https://mcp.soleon.ai/mcp
 ```
 
 It prints the tool's JSON answer, follows an agent tool call that answers
