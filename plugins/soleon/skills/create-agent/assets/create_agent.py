@@ -427,8 +427,7 @@ def display_of(entry: Dict[str, Any]) -> str:
 
 #: The Soleon SPA and the MCP server are two vanity hostnames over the SAME
 #: deployment, and each is a pure function of the env name: `mcp[-{env}].{base}`
-#: and the site's: `soleon[-{env}].{base}` under oppizi.com, `app[-{env}].{base}`
-#: under every other base (the platform's `shared_keys.mcp_host` and
+#: and the site's, `app[-{env}].{base}` (the platform's `shared_keys.mcp_host` and
 #: `shared_keys.site_host`: prod drops the suffix, every other env carries it).
 #: So the page the person opens is DERIVED from the server this toolkit is
 #: connected to, never assumed.
@@ -448,8 +447,7 @@ def soleon_links(server_url: Optional[str], slug: str) -> Dict[str, str]:
     if not match:
         return {}
     env, base = match.group("env"), match.group("base")
-    label = "soleon" if base == "oppizi.com" or base.endswith(".oppizi.com") else "app"
-    spa = "{}.{}".format(label, base) if env is None else "{}-{}.{}".format(label, env, base)
+    spa = "app.{}".format(base) if env is None else "app-{}.{}".format(env, base)
     # `?env=` is the SPA's app-env selector and the shareable form it stamps on
     # every route (`ui/src/state/EnvContext.tsx`). APP_ENV is the partition every
     # call in the plan writes to, so the link opens the agent that was just made.
