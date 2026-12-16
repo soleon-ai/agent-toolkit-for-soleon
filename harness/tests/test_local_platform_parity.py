@@ -191,7 +191,7 @@ def test_a_delegate_is_published_and_run_under_its_platform_name(tmp_path):
             ran.append((delegate_id, task))
             return shim._text_result("edited")
     runner = _Runner(delegates=delegates, slug=SLUG, tools_path=str(tmp_path / "tools.json"),
-                     server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet", binary="/opt/claude")
+                     server_url="https://mcp-dev.soleon.ai/mcp", model="sonnet", binary="/opt/claude")
     server = shim.AgentToolsServer(SLUG, [], client=None, delegate_runner=runner,
                                    delegate_ids=["subagent_c8ae38387637"], agent_dir=str(tmp_path))
     names = [t["name"] for t in server.published]

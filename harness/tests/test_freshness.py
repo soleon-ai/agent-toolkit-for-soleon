@@ -32,7 +32,7 @@ def _plugin(root: Path, name="soleon", version="1.0.30", url="${user_config.serv
     (root / ".claude-plugin").mkdir(parents=True)
     (root / ".claude-plugin" / "plugin.json").write_text(json.dumps({
         "name": name, "version": version,
-        "userConfig": {"server_url": {"default": "https://mcp-dev.oppizi.com/mcp"}}}), encoding="utf-8")
+        "userConfig": {"server_url": {"default": "https://mcp-dev.soleon.ai/mcp"}}}), encoding="utf-8")
     (root / ".mcp.json").write_text(json.dumps({"mcpServers": {"soleon": {"url": url}}}), encoding="utf-8")
     return root
 
@@ -121,7 +121,7 @@ def test_the_newest_build_is_the_highest_installed_for_the_same_platform(tmp_pat
 
 
 def test_the_server_is_the_plugin_setting_default_unless_mcp_json_names_one(tmp_path):
-    assert fr.plugin_info(_plugin(tmp_path / "a"))["server"] == "https://mcp-dev.oppizi.com/mcp"
+    assert fr.plugin_info(_plugin(tmp_path / "a"))["server"] == "https://mcp-dev.soleon.ai/mcp"
     prod = _plugin(tmp_path / "b", name="soleon-prod", url="https://mcp.soleon.ai/mcp")
     info = fr.plugin_info(prod)
     assert info["server"] == "https://mcp.soleon.ai/mcp" and info["kind"] == "generated"

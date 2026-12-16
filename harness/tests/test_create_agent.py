@@ -585,16 +585,12 @@ def test_the_link_follows_the_server_the_toolkit_is_talking_to():
     deployment entirely."""
     prod = ca.soleon_links("https://mcp.soleon.ai/mcp", "investor-inbox")
     assert prod["agent"].startswith("https://app.soleon.ai/agents/investor-inbox/edit")
-    branch = ca.soleon_links("https://mcp-ahp-889.oppizi.com/mcp", "x")
-    assert branch["agents"].startswith("https://soleon-ahp-889.oppizi.com/agents")
+    branch = ca.soleon_links("https://mcp-ahp-889.soleon.ai/mcp", "x")
+    assert branch["agents"].startswith("https://app-ahp-889.soleon.ai/agents")
     # The base domain is a parameter of the platform's own rule (client installs
-    # carry their own), so it is derived too rather than pinned to oppizi.com.
+    # carry their own), so it is derived too rather than pinned to soleon.ai.
     other = ca.soleon_links("https://mcp-dev.acme.example/mcp", "x")
     assert other["agent"].startswith("https://app-dev.acme.example/agents/x/edit")
-    # soleon.ai (dev and Pluto moved 2026-12): the site is `app[-{env}]`, prod `app`.
-    assert ca.soleon_links("https://mcp-pluto.soleon.ai/mcp", "x")["agents"].startswith(
-        "https://app-pluto.soleon.ai/agents")
-    assert ca.soleon_links("https://mcp.soleon.ai/mcp", "x")["agents"].startswith("https://app.soleon.ai/agents")
 
 
 @pytest.mark.parametrize("url", [
