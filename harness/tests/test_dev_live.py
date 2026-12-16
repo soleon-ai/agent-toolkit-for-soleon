@@ -181,8 +181,11 @@ def test_sync_never_moves_a_checkout_it_could_lose_work_in(monkeypatch, state, s
     assert says in str(exc.value) and moved == []
 
 
-@pytest.mark.parametrize("env", ["pluto", "dev"])
-def test_an_env_copy_is_the_plugin_renamed_and_pointed_at_that_env(tmp_path, env):
+@pytest.mark.parametrize("env,url", [
+    ("pluto", "https://oppizi.mcp-pluto.soleon.ai/mcp"),  # Oppizi signs in at its own address
+    ("dev", "https://mcp-dev.soleon.ai/mcp"),
+])
+def test_an_env_copy_is_the_plugin_renamed_and_pointed_at_that_env(tmp_path, env, url):
     """Dan, 2026-12-11: a copy for Pluto, so the main plugin stays on dev; and a dev copy, for a machine
     that runs the copies with the main plugin switched off (2026-12-12)."""
     name = "soleon-" + env
@@ -192,7 +195,6 @@ def test_an_env_copy_is_the_plugin_renamed_and_pointed_at_that_env(tmp_path, env
 
     manifest = json.loads((target / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
     assert manifest["name"] == name
-    url = "https://mcp-{}.soleon.ai/mcp".format(env)
     assert manifest["userConfig"]["server_url"]["default"] == url
     mcp = json.loads((target / ".mcp.json").read_text(encoding="utf-8"))
     assert {e["url"] for e in mcp["mcpServers"].values()} == {url}

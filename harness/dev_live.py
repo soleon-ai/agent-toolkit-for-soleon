@@ -3,7 +3,7 @@
 
     python3 harness/dev_live.py sync          # fast-forward to origin/main, rebuild the prod copy
     python3 harness/dev_live.py prod-copy     # rebuild the prod copy only
-    python3 harness/dev_live.py env-copy --env pluto   # build soleon-pluto, pointed at mcp-pluto.soleon.ai
+    python3 harness/dev_live.py env-copy --env pluto   # build soleon-pluto, pointed at oppizi.mcp-pluto.soleon.ai
     python3 harness/dev_live.py copies        # rebuild every copy on this machine from this checkout, any branch
     python3 harness/dev_live.py status        # what is live, and how far behind origin/main
 
@@ -73,8 +73,16 @@ def env_copy_name(env: str) -> str:
     return "soleon-" + env
 
 
+#: The organization whose own toolkit address an env's copy uses. An organization
+#: with its own sign-in list signs in at `{org}.mcp-{env}`; the shared `mcp-{env}`
+#: signs in against the platform's list, which no longer holds its people
+#: (Dan, 2026-12-16: Oppizi on Pluto). An env not named here uses the shared one.
+_ENV_ORGANIZATION = {"pluto": "oppizi"}
+
+
 def env_url(env: str) -> str:
-    return "https://mcp-{}.soleon.ai/mcp".format(env)
+    org = _ENV_ORGANIZATION.get(env)
+    return "https://{}mcp-{}.soleon.ai/mcp".format(org + "." if org else "", env)
 
 
 def env_copy_dir(env: str) -> Path:
