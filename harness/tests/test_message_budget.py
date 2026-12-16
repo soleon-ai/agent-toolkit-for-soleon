@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from _local_emulation_fixtures import BIN, SLUG
+from _local_emulation_fixtures import BIN, PLUGIN, SLUG
 
 sys.path.insert(0, str(BIN))
 import soleon_agent_tools_mcp as shim  # noqa: E402
@@ -140,8 +140,75 @@ def test_at_the_wind_down_point_a_tool_call_is_refused_and_says_why(tmp_path, ca
     assert rc == 0 and decision["permissionDecision"] == "deny"
     reason = decision["permissionDecisionReason"]
     assert reason.startswith("per-message token budget exhausted: used=85000 budget=100000")
-    assert "85,000 of its 100,000-token Per Message Token Budget" in reason
+    assert "85,000 of the 100,000 tokens its Per Message Token Budget allows" in reason
     assert "answer now" in reason
+
+
+def test_a_call_let_through_leaves_the_room_left_for_the_hooks_shell(tmp_path, capsys):
+    """hooks.json lets the next calls through without Python while the hint
+    is fresh and the room is wider than one model call can spend."""
+    agent_dir = _pulled(tmp_path, budget=1_000_000)
+    _agent_spend(tmp_path, 100_000)
+    before = int(__import__("time").time())
+    rc, out = _run_agent_hook(_hook(tmp_path), capsys)
+    assert rc == 0 and out == ""
+    stamp, room = (agent_dir / mb.ROOM_FILE).read_text(encoding="ascii").split(" ")
+    assert int(stamp) >= before and int(room) == mb.wind_down_at(1_000_000) - 100_000
+
+
+def test_no_room_is_left_once_the_wind_down_point_is_reached(tmp_path, capsys):
+    """Asking or refusing removes an earlier hint, so the hooks' shell checks
+    every later call, and its follow-up, with Python again."""
+    agent_dir = _pulled(tmp_path, budget=100000)
+    (agent_dir / mb.ROOM_FILE).write_text("{} 400000".format(int(__import__("time").time())), encoding="ascii")
+    _agent_spend(tmp_path, 85000)
+    _run_agent_hook(_hook(tmp_path, tool_use_id="toolu_01X"), capsys)
+    assert not (agent_dir / mb.ROOM_FILE).exists()
+    (agent_dir / mb.ROOM_FILE).write_text("1 400000", encoding="ascii")
+    _run_agent_hook(_hook(tmp_path, mode="dontAsk"), capsys)
+    assert not (agent_dir / mb.ROOM_FILE).exists()
+
+
+def test_the_shell_gate_uses_the_hints_own_limits():
+    """The shell reads the hint with the numbers this module defines."""
+    hooks = json.loads((PLUGIN / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+    (cmd,) = [h["command"] for e in hooks["PreToolUse"] for h in e["hooks"] if "agent-pretool" in h["command"]]
+    assert mb.ROOM_FILE in cmd
+    assert "-lt {}".format(mb.ROOM_FRESH_S) in cmd and "-gt {}".format(mb.ROOM_SKIP_ABOVE) in cmd
+    assert mb.ROOM_SKIP_ABOVE > 1.25 * 220_000  # one call rewriting a late run's whole context
+
+
+# --- the effort ceiling caps one message, as on Soleon --------------------------
+
+@pytest.mark.parametrize("effort,expected", [
+    (None, 1_500_000),                                          # no effort = balanced, the whole budget
+    ({"default": "swift", "ceiling": "swift"}, 900_000),         # Flyer Builder: 60%
+    ({"default": "swift", "ceiling": "balanced"}, 1_500_000),    # the CEILING decides
+    ({"default": "thorough"}, 1_500_000),                        # never above the budget
+    ({"default": "balanced", "ceiling": "swift"}, 1_500_000),    # a ceiling below the default is the default
+    ({"default": "Swift ", "ceiling": "bogus"}, 900_000),        # an unknown ceiling falls back to the default
+])
+def test_the_working_budget_follows_the_effort_ceiling_like_soleons_loop(effort, expected):
+    """Soleon raises a turn's soft budget at most once, to `soft_budget_for(hard, 1.0, ceiling)`:
+    the budget times its band's multiplier (Swift 0.6). Flyer Builder (1,500,000, Swift) wound
+    down on Soleon at about 780,000 while the local line sat at 1,275,000 (2026-12-05)."""
+    loop = {"tokenBudget": 1_500_000}
+    if effort is not None:
+        loop["effort"] = effort
+    assert mb.working_budget({"loop": loop}) == expected
+
+
+def test_a_swift_agent_winds_down_where_soleon_does(tmp_path, capsys):
+    agent_dir = _pulled(tmp_path, budget=1_500_000)
+    (agent_dir / "config.json").write_text(json.dumps(
+        {"loop": {"tokenBudget": 1_500_000, "effort": {"default": "swift", "ceiling": "swift"}}}))
+    assert mb.budget_of(agent_dir) == 900_000
+    _agent_spend(tmp_path, 764_000)
+    assert _run_agent_hook(_hook(tmp_path), capsys) == (0, "")
+    _agent_spend(tmp_path, 765_000)
+    decision = json.loads(_run_agent_hook(_hook(tmp_path), capsys)[1])["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "used=765000 budget=900000" in decision["permissionDecisionReason"]
 
 
 def test_helpers_spend_counts_against_the_agents_message(tmp_path, capsys):

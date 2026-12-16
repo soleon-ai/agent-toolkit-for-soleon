@@ -33,10 +33,15 @@ Where the numbers come from (each verified against Claude Code 2.1.x):
 The ledger (`<agent dir>/.local-budget.json`) holds each live message's state
 — see `Ledger` for what a message covers.
 
-Not mirrored: Soleon can lower the wind-down point for a simple request (its
-per-turn "soft budget" comes from a complexity estimate this run cannot
-reproduce). Locally the wind-down sits at the full budget's 85%, the most any
-Soleon turn gets — so a local run never refuses what Soleon would allow.
+The budget a local run works to is Soleon's WORKING budget at its most: the
+Per Message Token Budget scaled by the agent's effort ceiling (`working_budget`;
+a Swift ceiling gives 60%), the level Soleon raises a turn's soft budget to
+once. Soleon also lowers a turn's line for a simpler request (its per-turn
+"soft budget", from a complexity estimate of the request): when the platform's
+turn start answers that working budget for the request (`budget.workingBudget`),
+the turn's line is that one (`turn_working_budget`), exactly Soleon's. A
+server whose turn start does not carry it leaves the line at the most a Soleon
+turn may spend; the toolkit never estimates the complexity itself.
 
 Hooks:
     python3 soleon_message_budget.py agent-pretool          # plugin PreToolUse
@@ -62,6 +67,40 @@ TURN_FILE_NAME = ".local-turn.json"
 #: soleon_agent_tools_mcp.EXTRACTION_FILE — present while the agent runs a
 #: knowledge-base extraction job (`soleon_kb_local_ingest.py prepare-extractor`).
 EXTRACTION_FILE = ".local-extraction.json"
+#: `<epoch seconds> <tokens left before the wind-down>`, written by every check
+#: that lets a call through, so the hook's shell can let the next calls through
+#: without starting Python (hooks.json: on Windows each Python start under a
+#: step's load cost ~0.2-4 s, Pluto 2026-12-06). It may only while one model
+#: call cannot reach the wind-down: the hint is at most ROOM_FRESH_S old and
+#: the room left is above ROOM_SKIP_ABOVE, more than one call's whole context
+#: rewritten (220k at 1.25 = 275k). Both numbers are pinned in hooks.json.
+ROOM_FILE = ".local-budget-room"
+ROOM_FRESH_S = 20
+ROOM_SKIP_ABOVE = 300_000
+
+
+def note_room(agent_dir: Path, room: int, now: Optional[float] = None) -> None:
+    """Leave the room-left hint for the shell (best effort: without it the
+    next call only starts Python, as before)."""
+    path = agent_dir / ROOM_FILE
+    tmp = "{}.{}.tmp".format(path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="ascii") as fh:
+            fh.write("{} {}".format(int(now if now is not None else time.time()), max(0, int(room))))
+        _retrying(lambda: os.replace(tmp, str(path)))
+    except OSError as exc:
+        sys.stderr.write("soleon: could not leave the budget hint: {}\n".format(exc))
+
+
+def clear_room(agent_dir: Path) -> None:
+    """Remove the hint: a call is being asked about or refused, so no shell
+    check may let a call through, before or after it, without Python."""
+    try:
+        (agent_dir / ROOM_FILE).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        sys.stderr.write("soleon: could not remove the budget hint: {}\n".format(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -93,8 +132,9 @@ EXTRACTION_FILE = ".local-extraction.json"
 def budget_of(agent_dir: Path) -> int:
     """The budget the agent works to now: an extraction job's own budget while
     it runs one (the platform enforces the source's ``tokenBudgetMax`` on an
-    extraction, never the agent's per-message setting), else its Per Message
-    Token Budget. 0 (no budget) while it runs a job whose budget the person
+    extraction, never the agent's per-message setting), else what its Per
+    Message Token Budget allows one message at its effort ceiling
+    (`working_budget`). 0 (no budget) while it runs a job whose budget the person
     waived (`prepare-extractor --waive-budget`, approved through `waiver_gate`)."""
     try:
         job = json.loads((agent_dir / EXTRACTION_FILE).read_text(encoding="utf-8"))
@@ -106,9 +146,65 @@ def budget_of(agent_dir: Path) -> int:
     except (OSError, ValueError):
         pass
     try:
-        return message_budget(json.loads((agent_dir / "config.json").read_text(encoding="utf-8")))
+        config = json.loads((agent_dir / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return DEFAULT_LIMIT
+    most = working_budget(config)
+    if most <= 0:
+        return most
+    return turn_working_budget(agent_dir) or most
+
+
+def turn_working_budget(agent_dir: Path) -> Optional[int]:
+    """THIS turn's working budget as Soleon computed it for the request, when the
+    turn's start answered it (soleon_turn_hooks.start records `workingBudget`
+    in the turn file): Soleon scales the budget by the request's complexity
+    too, so a simple request winds down earlier there (2026-12-12, flyer-builder:
+    Soleon 990,000 for a "complex" request at 0.75, the local run 1,320,000).
+    None when the platform's turn start did not carry it."""
+    try:
+        record = json.loads((agent_dir / TURN_FILE_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = record.get("workingBudget") if isinstance(record, dict) else None
+    return int(raw) if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else None
+
+
+#: shared/effort_contract.py STOPS / DEFAULT, and shared/token_budget.py
+#: `_SOFT_BUDGET_BAND_MULT` (indexed by the stop).
+EFFORT_STOPS = ("swift", "balanced", "thorough", "exhaustive")
+EFFORT_DEFAULT = "balanced"
+BAND_BUDGET_MULT = (0.6, 1.0, 1.3, 1.6)
+
+
+def effort_ceiling(config: Any) -> str:
+    """The agent's effort ceiling, resolved like `effort_contract.resolve_effort`
+    over `loop.effort`: an unknown stop falls back (default → `balanced`,
+    ceiling → the default), and a ceiling below the default is the default."""
+    loop = config.get("loop") if isinstance(config, dict) and isinstance(config.get("loop"), dict) else {}
+    raw = loop.get("effort") if isinstance(loop.get("effort"), dict) else {}
+
+    def stop(value: Any, fallback: str) -> str:
+        value = value.strip().lower() if isinstance(value, str) else ""
+        return value if value in EFFORT_STOPS else fallback
+
+    default = stop(raw.get("default"), EFFORT_DEFAULT)
+    ceiling = stop(raw.get("ceiling"), default)
+    return ceiling if EFFORT_STOPS.index(ceiling) >= EFFORT_STOPS.index(default) else default
+
+
+def working_budget(config: Any) -> int:
+    """The most one Soleon turn of this agent may spend before it winds down:
+    the Per Message Token Budget scaled by its effort ceiling's band, as the
+    loop's one raise of the soft budget allows (`loop._soft_budget_ceiling_target`
+    = `soft_budget_for(hard, 1.0, ceiling level)`). A Swift ceiling gives 60% of
+    the budget: Flyer Builder (1,500,000, Swift) wound down on Soleon at about
+    780,000 while the local run's line sat at 1,275,000 (2026-12-05). 0 = off."""
+    hard = message_budget(config)
+    if hard <= 0:
+        return hard
+    mult = BAND_BUDGET_MULT[EFFORT_STOPS.index(effort_ceiling(config))]
+    return int(round(hard * max(0.05, min(1.0, mult))))
 
 
 def wind_down_at(budget: int) -> int:
@@ -471,8 +567,9 @@ def spent(state: Dict[str, Any]) -> int:
 def refusal(used: int, budget: int, *, who: str, helper: bool = False) -> str:
     text = (
         "per-message token budget exhausted: used={used} budget={budget} — this message has used "
-        "{used:,} of its {budget:,}-token Per Message Token Budget (the agent, its subagents and every "
-        "helper share it), and Soleon stops tool use at {pct}% of it. Do not call any more tools: {who} "
+        "{used:,} of the {budget:,} tokens its Per Message Token Budget allows one message at its effort "
+        "ceiling (the agent, its subagents and every helper share it), and Soleon stops tool use at "
+        "{pct}% of it. Do not call any more tools: {who} "
         "must answer now from what it has already gathered, and say plainly what it could not get to."
     ).format(used=used, budget=budget, pct=int(WIND_DOWN_FRACTION * 100), who=who)
     if helper:
@@ -489,7 +586,7 @@ def waiver_request(used: int, budget: int, *, extraction: bool, who: str) -> str
     (`claude -p`) Claude Code denies the call and the model reads this text
     instead, so it also says what to do when refused."""
     what, scope = (("extraction job's token budget", "extraction job") if extraction
-                   else ("Per Message Token Budget", "message"))
+                   else ("Per Message Token Budget at its effort ceiling", "message"))
     return (
         "Soleon token budget: this {scope} has used {used:,} of its {budget:,}-token {what} "
         "(used={used} budget={budget}; the agent, its subagents and every helper share it), and "
@@ -548,6 +645,9 @@ def _pulled_agent_of(hook: Dict[str, Any]) -> Optional[Tuple[Path, bool]]:
     candidate = Path(hook.get("cwd") or os.getcwd()) / ".soleon" / "agents" / slug
     if not slug or not (candidate / "pull.json").is_file():
         return None
+    import soleon_owner
+    if not soleon_owner.acts_on(candidate):
+        return None  # pulled with another enabled copy of this plugin: its hook counts this call
     return candidate, bool(sep)
 
 
@@ -734,8 +834,13 @@ def agent_pretool(hook: Dict[str, Any]) -> int:
         return 0
     used = spent(state)
     if used < wind_down_at(budget):
+        if not state.get("asked"):
+            note_room(agent_dir, wind_down_at(budget) - used)
         return 0
     who = "this subagent" if is_subagent else "the agent"
+    # Past the wind-down point: the hint goes, so the hooks' shell checks every
+    # call again, before and after it (hooks.json).
+    clear_room(agent_dir)
     tool_use_id = hook.get("tool_use_id")
     if isinstance(tool_use_id, str) and tool_use_id and hook.get("permission_mode") != "dontAsk":
         # The person decides: approving waives the budget for the rest of the

@@ -341,12 +341,12 @@ def test_a_steps_calls_go_as_one_batch_and_each_gets_its_own_answer():
         return _done([{"tool": c["name"], "result": "r-" + c["name"]} if c["name"] != "bad"
                       else {"error": "tool_error", "tool": "bad", "detail": "boom"} for c in calls])
     b = par.PlatformBatcher(lambda c: sent["one"].append(c["name"]), batch, window_s=0.05)
-    answers = _run_together(b, [_call("web_search"), _call("bad"), _call("web_fetch")])
+    answers = _run_together(b, [_call("read_skill"), _call("bad"), _call("read_file")])
     assert sent["one"] == [] and len(sent["batch"]) == 1
-    assert sorted(sent["batch"][0]) == ["bad", "web_fetch", "web_search"]
+    assert sorted(sent["batch"][0]) == ["bad", "read_file", "read_skill"]
     by_tool = {a.get("result", {}).get("tool") or a.get("tool"): a for a in answers}
-    assert by_tool["web_search"] == {"status": 200, "state": "done", "call_id": "lc_b", "op": "tool_call",
-                                     "session_id": "s", "result": {"tool": "web_search", "result": "r-web_search"}}
+    assert by_tool["read_skill"] == {"status": 200, "state": "done", "call_id": "lc_b", "op": "tool_call",
+                                     "session_id": "s", "result": {"tool": "read_skill", "result": "r-read_skill"}}
     assert by_tool["bad"]["state"] == "error" and by_tool["bad"]["error"] == "tool_error"
     assert by_tool["bad"]["detail"] == "boom" and by_tool["bad"]["op"] == "tool_call"
 
@@ -399,6 +399,137 @@ def test_a_failed_batch_fails_every_call_of_it():
     for th in threads:
         th.join(5)
     assert errors == ["down", "down"]
+
+
+def test_quick_calls_written_while_one_is_on_soleon_go_together_in_the_next_request():
+    """Claude Code starts each call once the model has written it, ~0.5 s apart; Soleon's fast lane runs one
+    request at a time. The calls that arrive while one is in flight go as ONE request, not one by one."""
+    sent = []
+    release = threading.Event()
+
+    def one(c):
+        sent.append([c["name"]])
+        if c["name"] == "first":
+            release.wait(5)
+        return {"state": "done", "n": c["name"]}
+
+    def batch(calls):
+        sent.append(sorted(c["name"] for c in calls))
+        return _done([{"tool": c["name"]} for c in calls])
+    b = par.PlatformBatcher(one, batch, window_s=0.01)
+    answers = {}
+
+    def go(name):
+        answers[name] = b.run(_call(name))
+    first = threading.Thread(target=go, args=("first",))
+    first.start()
+    time.sleep(0.1)  # the first call is on Soleon
+    later = [threading.Thread(target=go, args=(n,)) for n in ("note1", "note2", "read")]
+    for th in later:
+        th.start()
+        time.sleep(0.05)  # written apart, as the model writes them
+    release.set()
+    for th in [first] + later:
+        th.join(5)
+    assert sent == [["first"], ["note1", "note2", "read"]]
+    assert answers["first"] == {"state": "done", "n": "first"}
+    assert answers["note2"]["result"] == {"tool": "note2"}
+
+
+def test_a_quick_calls_answer_is_not_held_for_the_calls_queued_behind_it():
+    gates = {"first": threading.Event(), "next": threading.Event()}
+    sent = []
+
+    def one(c):
+        sent.append(c["name"])
+        gates[c["name"]].wait(5)
+        return {"state": "done", "n": c["name"]}
+    b = par.PlatformBatcher(one, lambda calls: pytest.fail("one call each"), window_s=0.01)
+    got = {}
+    th1 = threading.Thread(target=lambda: got.update(first=b.run(_call("first"))))
+    th1.start()
+    time.sleep(0.1)
+    th2 = threading.Thread(target=lambda: got.update(next=b.run(_call("next"))))
+    th2.start()
+    time.sleep(0.1)
+    assert sent == ["first"]  # next waits for the request on Soleon
+    gates["first"].set()
+    th1.join(5)
+    assert got["first"] == {"state": "done", "n": "first"}
+    time.sleep(0.1)
+    assert sent == ["first", "next"] and "next" not in got  # first answered while next is on Soleon
+    gates["next"].set()
+    th2.join(5)
+    assert got["next"] == {"state": "done", "n": "next"}
+
+
+def test_a_call_waiting_for_soleon_holds_no_fan_out_place():
+    """At swift (fan-out 2) a step's reads went one request each: one on Soleon, one waiting to join the next
+    request, the rest waiting for a place. Soleon applies the fan-out to the request it runs, so a call waiting
+    for Soleon gives its place up and the step's other calls join one request."""
+    sent = []
+    release = threading.Event()
+
+    def one(c):
+        sent.append([c["name"]])
+        release.wait(5)
+        return {"state": "done"}
+
+    def batch(calls):
+        sent.append(sorted(c["name"] for c in calls))
+        return _done([{"tool": c["name"]} for c in calls])
+    b = par.PlatformBatcher(one, batch, window_s=0.01)
+    out = []
+    calls = par.ParallelCalls(out.append, limit=2)
+
+    def handle(msg):
+        b.run(_call(msg["params"]["name"]))
+        return {"jsonrpc": "2.0", "id": msg["id"], "result": {}}
+    calls.submit(_msg(0, name="r0"), handle)
+    time.sleep(0.1)
+    for i in range(1, 6):
+        calls.submit(_msg(i, name="r{}".format(i)), handle)
+    time.sleep(0.2)
+    release.set()
+    calls.join(5)
+    assert sent == [["r0"], ["r1", "r2", "r3", "r4", "r5"]] and len(out) == 6
+
+
+def test_a_slow_call_never_shares_a_request_with_quick_calls():
+    """A request holding a code run takes a slow lane on Soleon: a note in it would wait for the build."""
+    sent = []
+
+    def batch(calls):
+        sent.append(sorted(c["name"] for c in calls))
+        return _done([{"tool": c["name"]} for c in calls])
+    b = par.PlatformBatcher(lambda c: sent.append([c["name"]]) or {"state": "done"}, batch, window_s=0.05)
+    _run_together(b, [_call("write_file"), _call("run_code_file"), _call("read_file"),
+                      _call("browser_navigate")])
+    assert sorted(sent) == [["browser_navigate", "run_code_file"], ["read_file", "write_file"]]
+
+
+def test_each_web_call_goes_as_its_own_request():
+    """A web call waits on another site: beside a note, a build or another web call in one request, each would
+    answer only with the slowest (a 2 s search came back after 29 s, behind an archived page's download)."""
+    sent = []
+
+    def batch(calls):
+        sent.append(sorted(c["name"] for c in calls))
+        return _done([{"tool": c["name"]} for c in calls])
+    b = par.PlatformBatcher(lambda c: sent.append([c["name"]]) or {"state": "done"}, batch, window_s=0.05)
+    _run_together(b, [_call("write_file"), _call("web_search"), _call("web_fetch"), _call("read_file"),
+                      _call("run_code_file"), _call("web_fetch")])
+    assert sorted(sent) == [["read_file", "write_file"], ["run_code_file"], ["web_fetch"], ["web_fetch"],
+                            ["web_search"]]
+
+
+@pytest.mark.parametrize("name,slow", [("run_code_file", True), ("write_and_run_code", True),
+                                       ("approve_pending_action", True), ("browser_screenshot", True),
+                                       ("mcp_code_execution_run", True), ("write_file", False),
+                                       ("web_fetch", True), ("web_search", True), ("read_skill", False),
+                                       (None, False)])
+def test_slow_call_mirrors_soleons_lanes(name, slow):
+    assert par.slow_call(name) is slow
 
 
 def test_split_batch_answers_a_whole_batch_failure_to_every_call():

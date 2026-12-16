@@ -20,11 +20,12 @@ Locally two things stood in the way, and both are needed:
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 #: The platform's fan-out per effort stop (effort.py STOPS / _TOOL_FANOUT_LIMIT).
 FANOUT = {"swift": 2, "balanced": 4, "thorough": 6, "exhaustive": 8}
@@ -66,6 +67,30 @@ def mark_concurrent(tool: Dict[str, Any]) -> Dict[str, Any]:
     return dict(tool, annotations=dict(tool.get("annotations") or {}, readOnlyHint=True))
 
 
+#: The fan-out place the current call thread holds (`ParallelCalls`), so `platform_wait` can give it up.
+_thread = threading.local()
+
+
+@contextlib.contextmanager
+def platform_wait():
+    """While a call waits for Soleon it holds no fan-out place here. Soleon applies the agent's fan-out to each
+    request it runs (agent-infra containers/shared/local_control.py `call_tools`, `fanout_limit`), and a place
+    held here while the call waited kept the step's other calls from reaching the batcher at all: at swift (2)
+    one call was on Soleon, one waited to join the next request, and the rest waited for a place, so a step's
+    reads went one request each (Pluto 2026-12-06: four reads of one step, 1.7-1.9 s apiece, in a row)."""
+    place = getattr(_thread, "place", None)
+    if place is None:
+        yield
+        return
+    _thread.place = None
+    place.release()
+    try:
+        yield
+    finally:
+        place.acquire()
+        _thread.place = place
+
+
 class ParallelCalls:
     """`submit(msg, handle)` runs `handle(msg)` on its own thread and writes
     the answer with `write(resp)`. At most `limit` run at once; a call waits
@@ -83,6 +108,7 @@ class ParallelCalls:
     def submit(self, msg: Dict[str, Any], handle: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]) -> None:
         params = msg.get("params") or {}
         name = str(params.get("name") or "")
+        _trace("received", [{"name": name}])
         path = file_path_of(name, params.get("arguments"))
         with self._lock:
             before = self._last_write.get(path) if path else None
@@ -101,7 +127,11 @@ class ParallelCalls:
             if before is not None:
                 before.wait()
             with self._places:
-                resp = handle(msg)
+                _thread.place = self._places
+                try:
+                    resp = handle(msg)
+                finally:
+                    _thread.place = None
         except Exception as exc:  # noqa: BLE001 — one bad call must not kill the server
             self._log("internal error on {}: {}".format(msg.get("method"), type(exc).__name__))
             resp = {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32603, "message": str(exc)}}
@@ -146,6 +176,45 @@ BATCH_MAX_CHARS = 180_000
 _BATCH_DEFAULT_NEXT = ("Read error/detail; fix the call (or ask the person, for "
                        "approval_required) and retry.")
 
+#: The calls Soleon's queue gives their own lanes (agent-infra lambda/data_invoke/local_call_verbs.py
+#: `_SLOW_LOCAL_TOOLS`, `_slow_local_call`): a sandbox code run, a web call, a browser call, an approval. Every
+#: other call of a local conversation rides the developer's ONE fast lane, a FIFO group that runs one request at
+#: a time.
+#: A web call waits on another site, and each goes as its OWN request (`_WEB_LOCAL_TOOLS` there gives each the
+#: next slow lane): on Soleon the agent's loop finishes each call of a step on its own, and one request answers
+#: only with its slowest call (Carhartt, 2026-12-08: a search that took 2 s came back after 29 s, behind an
+#: archived page's download on the fast lane, and the look note written beside it waited as long).
+WEB_TOOLS = frozenset({"web_search", "web_fetch"})
+SLOW_TOOLS = frozenset({"write_and_run_code", "run_code_file", "approve_pending_action"}) | WEB_TOOLS
+
+
+#: When set, every platform call's arrival, request and answer is appended to this file (one JSON line each,
+#: with wall-clock time), to see how a run's calls reach Soleon. Off by default. A tool server started by an app
+#: does not inherit the shell's environment, so a file `batch-trace.on` beside TRACE_DEFAULT turns it on too.
+TRACE_ENV = "SOLEON_BATCH_TRACE"
+TRACE_DEFAULT = os.path.join(os.path.expanduser("~"), ".claude", "soleon", "batch-trace.jsonl")
+_trace_lock = threading.Lock()
+
+
+def _trace(event: str, calls: List[Dict[str, Any]]) -> None:
+    path = os.environ.get(TRACE_ENV) or (
+        TRACE_DEFAULT if os.path.exists(os.path.join(os.path.dirname(TRACE_DEFAULT), "batch-trace.on")) else None)
+    if not path:
+        return
+    line = json.dumps({"t": round(time.time(), 3), "pid": os.getpid(), "event": event,
+                       "names": [str(c.get("name")) for c in calls]})
+    try:
+        with _trace_lock, open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass  # a trace that cannot be written changes nothing about the call
+
+
+def slow_call(name: Any) -> bool:
+    """True for a call Soleon queues on a slow lane (`_slow_local_call`)."""
+    n = name if isinstance(name, str) else ""
+    return n in SLOW_TOOLS or n.startswith("browser_") or "code_execution" in n
+
 
 def split_batch(envelope: Any, count: int) -> List[Any]:
     """The answer of each call of a finished `call_agent_tools`, shaped exactly
@@ -186,7 +255,18 @@ class PlatformBatcher:
     approved, conversation, turn, ...). `send_one(call)` and
     `send_batch(calls)` make the request and follow it to its end (polling
     included); `send_batch` raises `BatchUnsupported` when the platform has no
-    such op, and the calls then go one by one from then on."""
+    such op, and the calls then go one by one from then on.
+
+    Claude Code starts each call as soon as the model has written it, so a
+    step's calls arrive about half a second apart, not within the window. A
+    quick call (`slow_call` false) that arrives while another quick call of
+    the turn is on Soleon therefore waits for it and goes with every other
+    call that arrived meanwhile, as ONE request: Soleon's fast lane would run
+    them one at a time anyway, about 1.2 s each (Pluto 2026-12-06: four notes
+    of a step came back 2.8, 3.7, 4.6 and 5.8 s after they were written; a
+    read_file spent 0.26 s being dispatched, 0.6 s in InvokeAgentRuntime).
+    A slow call never shares a request with quick ones: the request would
+    take a slow lane and its notes would wait for the build."""
 
     def __init__(self, send_one: Callable[[Dict[str, Any]], Any],
                  send_batch: Callable[[List[Dict[str, Any]]], Any],
@@ -197,6 +277,8 @@ class PlatformBatcher:
         self._log = log
         self._lock = threading.Lock()
         self._pending: List[Dict[str, Any]] = []
+        #: the turn's quick calls waiting for the request on Soleon to finish, by `_key`
+        self._fast: Dict[tuple, List[Dict[str, Any]]] = {}
         self._supported = True
 
     @staticmethod
@@ -204,23 +286,64 @@ class PlatformBatcher:
         return tuple(call.get(k) for k in ("slug", "app_env", "conversation", "turn"))
 
     def run(self, call: Dict[str, Any]) -> Any:
+        _trace("arrive", [call])
+        try:
+            with platform_wait():
+                return self._run(call)
+        finally:
+            _trace("answered", [call])
+
+    def _run(self, call: Dict[str, Any]) -> Any:
         # An approved call, or one made under an extraction job, is the
         # person's yes or a job's own op: it goes alone, as before.
         if not self._supported or call.get("approved") or any(k.startswith("extraction") for k in call):
             return self._send_one(call)
+        if call.get("name") in WEB_TOOLS:
+            _trace("send", [call])
+            return self._send_one(call)  # its own request, its own slow lane (WEB_TOOLS)
         slot = {"call": call, "done": threading.Event(), "answer": None, "error": None}
-        with self._lock:
-            self._pending.append(slot)
-            leader = len(self._pending) == 1
-        if leader:
-            time.sleep(self._window_s)
+        if slow_call(call.get("name")):
             with self._lock:
-                group, self._pending = self._pending, []
-            self._flush(group)
+                self._pending.append(slot)
+                leader = len(self._pending) == 1
+            if leader:
+                time.sleep(self._window_s)
+                with self._lock:
+                    group, self._pending = self._pending, []
+                self._flush(group)
+        else:
+            key = self._key(call)
+            with self._lock:
+                queue = self._fast.get(key)
+                start = queue is None
+                if start:
+                    queue = self._fast[key] = []
+                queue.append(slot)
+            if start:
+                threading.Thread(target=self._drain, args=(key,), daemon=True, name="fast-lane").start()
         slot["done"].wait()
         if slot["error"] is not None:
             raise slot["error"]
         return slot["answer"]
+
+    def _drain(self, key: tuple) -> None:
+        """Send the turn's quick calls, one request at a time, each holding every call that arrived while the
+        one before it was on Soleon; ends when none is waiting."""
+        time.sleep(self._window_s)
+        while True:
+            with self._lock:
+                group = self._fast.get(key) or []
+                if not group:
+                    self._fast.pop(key, None)
+                    return
+                self._fast[key] = []
+            try:
+                self._flush(group)
+            except Exception as exc:  # noqa: BLE001 — every waiting call must get an answer, and the lane go on
+                for s in group:
+                    if not s["done"].is_set():
+                        s["error"] = exc
+                        s["done"].set()
 
     @staticmethod
     def _chunks(slots: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
@@ -263,6 +386,7 @@ class PlatformBatcher:
                 t.join()
 
     def _send(self, slots: List[Dict[str, Any]]) -> None:
+        _trace("send", [s["call"] for s in slots])
         try:
             if len(slots) == 1 or not self._supported:
                 for s in slots:
@@ -326,7 +450,71 @@ def batch_refused(text: str) -> bool:
 
 def broker_file(agent_dir: str, parent: Optional[int] = None) -> str:
     """Where the broker of THIS Claude Code session (the servers' common parent) is announced."""
-    return os.path.join(agent_dir, ".batch-broker-{}.json".format(os.getppid() if parent is None else parent))
+    return os.path.join(agent_dir, ".batch-broker-{}.json".format(session_pid() if parent is None else parent))
+
+
+#: Process images that start Python on Windows and stay alive as the interpreter's parent: a virtual
+#: environment's Scripts\python.exe is a redirector that runs the base interpreter as its CHILD, and the
+#: `py` launcher does the same.
+_LAUNCHERS = ("python.exe", "pythonw.exe", "python3.exe", "py.exe", "pyw.exe")
+_SESSION_PID: List[int] = []
+
+
+def session_pid(processes: Optional[Dict[int, Tuple[int, str]]] = None) -> int:
+    """The process both of a session's tool servers descend from: the parent, past any Python launcher.
+
+    Each server of an agent started from a venv's python.exe on Windows has its OWN launcher process as
+    its parent, so `os.getppid()` differed between the two, the workspace server never found the agent
+    server's broker, and the two batched alone (2026-12-12, Dan's machine: the venv launcher sat between
+    Claude Code and each server). `processes`: pid -> (parent pid, image name), read from Windows when
+    not given; elsewhere the parent is the session."""
+    pid = os.getppid()
+    if processes is None:
+        if os.name != "nt":
+            return pid
+        if _SESSION_PID:
+            return _SESSION_PID[0]  # a process's ancestors do not change: one snapshot per process
+        _SESSION_PID.append(session_pid(_windows_processes()))
+        return _SESSION_PID[0]
+    for _hop in range(4):
+        entry = processes.get(pid)
+        if entry is None or entry[1].lower() not in _LAUNCHERS or not entry[0]:
+            return pid
+        pid = entry[0]
+    return pid
+
+
+def _windows_processes() -> Dict[int, Tuple[int, str]]:
+    """pid -> (parent pid, image name) of every process (Toolhelp snapshot); {} when it cannot be read."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                        ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                        ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                        ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                        ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return {}
+        out: Dict[int, Tuple[int, str]] = {}
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                out[int(entry.th32ProcessID)] = (int(entry.th32ParentProcessID), str(entry.szExeFile))
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
+        return out
+    except Exception:  # noqa: BLE001 — unreadable: the parent stands, as before
+        return {}
 
 
 #: The exception classes a broker call may raise, by name, re-raised as the same class on the other side.
@@ -437,6 +625,10 @@ class RemoteBatcher:
             return None
 
     def run(self, call: Dict[str, Any]) -> Any:
+        with platform_wait():
+            return self._run(call)
+
+    def _run(self, call: Dict[str, Any]) -> Any:
         import socket
         b = self._broker()
         if b is None:

@@ -48,7 +48,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 DEFAULT_SERVER_URL = "https://mcp-dev.soleon.ai/mcp"
 DEFAULT_CREDENTIALS_PATH = os.path.join("~", ".claude", ".credentials.json")
@@ -366,6 +366,79 @@ def _expiry_of(entry: Optional[Dict[str, Any]]) -> Optional[float]:
 _AUTH_FAILURE_TEXT = ("signature has expired", "token could not be verified", "token has expired")
 
 
+#: A sleeping environment (env sleep, AHP-846) answers with one of these codes
+#: and starts waking; it takes a few minutes. The structured answer carries
+#: `code` and `retry_after_seconds`; until every path sends it, the code inside
+#: an error's text (a relayed `503 {"code": "ENV_ASLEEP"}`) counts the same.
+SLEEP_CODES = ("ENV_ASLEEP", "ENV_WAKING")
+WAKE_WAIT_DEFAULT_S = 15.0
+#: The longest one wait (a bigger Retry-After is waited in steps, re-asking).
+WAKE_WAIT_MAX_S = 60.0
+#: How long a call waits for a waking environment in all before it gives up.
+WAKE_TOTAL_S = 300.0
+_RETRY_KEYS = ("retry_after_seconds", "retryAfterSeconds", "retry_after", "retryAfter")
+
+
+def _walk(value: Any, depth: int = 0):
+    if depth > 6:
+        return
+    yield value
+    if isinstance(value, dict):
+        for v in value.values():
+            yield from _walk(v, depth + 1)
+    elif isinstance(value, list):
+        for v in value[:50]:
+            yield from _walk(v, depth + 1)
+
+
+def sleeping_env(value: Any) -> Optional[Tuple[str, float]]:
+    """`(code, seconds to wait)` when `value` (a tool envelope, an error's
+    payload or text, an HTTP body) says the environment is asleep or waking,
+    else None. The wait is the answer's own `retry_after_seconds` (or a
+    Retry-After it carries), else WAKE_WAIT_DEFAULT_S."""
+    if isinstance(value, (bytes, bytearray)):
+        value = value.decode("utf-8", "replace")
+    if isinstance(value, str):
+        text = value
+        try:
+            parsed = json.loads(value)
+            if isinstance(parsed, (dict, list)):
+                value = parsed
+        except ValueError:
+            pass
+    else:
+        try:
+            text = json.dumps(value, default=str)
+        except (TypeError, ValueError):
+            text = str(value)
+    code = next((c for c in SLEEP_CODES if c in text), None)
+    if code is None:
+        return None
+    wait = None
+    for node in _walk(value):
+        if isinstance(node, dict):
+            for key in _RETRY_KEYS:
+                raw = node.get(key)
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+                    wait = float(raw)
+                elif isinstance(raw, str) and raw.strip().isdigit():
+                    wait = float(raw.strip())
+                if wait is not None:
+                    break
+        if wait is not None:
+            break
+    return code, max(1.0, min(WAKE_WAIT_MAX_S, wait if wait is not None else WAKE_WAIT_DEFAULT_S))
+
+
+def _say_waking(server_url: str, code: str, wait_s: float, waited_s: float) -> None:
+    """One line per wait, where a person running the tool sees it."""
+    what = "is waking up" if code == "ENV_WAKING" else "is asleep; waking it"
+    sys.stderr.write("Soleon: the environment behind {} {} — trying again in {:.0f} s ({:.0f} s waited, "
+                     "gives up after {:.0f} s).\n".format(_host(server_url) or server_url, what, wait_s,
+                                                           waited_s, WAKE_TOTAL_S))
+    sys.stderr.flush()
+
+
 def _is_auth_failure(exc: Exception) -> bool:
     """The Soleon tool error that means "your token failed verification":
     `mcp_errors.invalid_token_error` (`stage: auth`) or its plain-text form."""
@@ -386,8 +459,13 @@ class SoleonMcpClient:
         token_override: Optional[str] = None,
         sleep: Callable[[float], None] = time.sleep,
         opener: Optional[Callable[..., Any]] = None,
+        on_waking: Optional[Callable[[str, str, float, float], None]] = None,
+        wake_total_s: float = WAKE_TOTAL_S,
     ):
         self.server_url = (server_url or DEFAULT_SERVER_URL).rstrip("/")
+        #: Told each time a call waits for a sleeping environment (server, code, wait, waited so far).
+        self._on_waking = on_waking or _say_waking
+        self._wake_total_s = wake_total_s
         self.store = CredentialStore(credentials_path)
         self._token_override = token_override if token_override is not None else os.environ.get(TOKEN_ENV_VAR)
         self._sleep = sleep
@@ -538,16 +616,56 @@ class SoleonMcpClient:
             raw = _read_body(resp, ctype)
         return _parse_mcp_body(raw, ctype)
 
+    def _wait_for_wake(self, found: Optional[Tuple[str, float]], waited: float) -> Optional[float]:
+        """Wait once for a sleeping environment to wake; the new total waited,
+        or None when the answer is not a sleeping one or the time is used up."""
+        if found is None or waited >= self._wake_total_s:
+            return None
+        code, wait = found
+        wait = min(wait, self._wake_total_s - waited)
+        if wait <= 0:
+            return None
+        self._on_waking(self.server_url, code, wait, waited)
+        self._sleep(wait)
+        return waited + wait
+
+    @staticmethod
+    def _http_sleep_answer(exc: Any, body: bytes) -> Optional[Tuple[str, float]]:
+        found = sleeping_env(body)
+        if found is None:
+            return None
+        header = None
+        try:
+            header = (exc.headers or {}).get("Retry-After") if getattr(exc, "headers", None) is not None else None
+        except Exception:  # noqa: BLE001 — a header that cannot be read is no header
+            header = None
+        if header and str(header).strip().isdigit() and not any(k in body.decode("utf-8", "replace")
+                                                                 for k in _RETRY_KEYS):
+            return found[0], max(1.0, min(WAKE_WAIT_MAX_S, float(str(header).strip())))
+        return found
+
     def list_tools(self) -> List[Dict[str, Any]]:
         """`tools/list`: the tools the server offers this person, each with its
-        input schema. One refresh on a 401, as `call_tool` does."""
+        input schema. One refresh on a 401, as `call_tool` does; a sleeping
+        environment is waited for (up to WAKE_TOTAL_S)."""
         token = self._resolve_token()
-        for attempt in range(2):
+        waited = 0.0
+        attempt = 0
+        while attempt < 2:
             try:
                 rpc = self._post({"jsonrpc": "2.0", "id": self._next_id, "method": "tools/list", "params": {}}, token)
             except urllib.error.HTTPError as exc:
                 if getattr(exc, "code", 0) == 401 and attempt == 0 and self._try_refresh(seen=token):
                     token = self._token or token
+                    attempt += 1
+                    continue
+                try:
+                    body = exc.read() or b""
+                except Exception:  # noqa: BLE001 — an unreadable body is an empty one
+                    body = b""
+                more = self._wait_for_wake(self._http_sleep_answer(exc, body), waited)
+                if more is not None:
+                    waited = more
                     continue
                 raise TransportError("Soleon MCP HTTP {} on tools/list".format(getattr(exc, "code", 0)))
             except urllib.error.URLError as exc:
@@ -561,11 +679,15 @@ class SoleonMcpClient:
         raise AuthError("Soleon rejected the token (401). " + RECONNECT_INSTRUCTION)
 
     def call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """One `tools/call`; returns the tool's parsed JSON envelope."""
+        """One `tools/call`; returns the tool's parsed JSON envelope. A sleeping
+        environment (ENV_ASLEEP / ENV_WAKING, as a structured answer, an HTTP
+        error or an error envelope) is waited for and asked again, honouring its
+        retry_after_seconds, for up to WAKE_TOTAL_S in all; one line per wait."""
         token = self._resolve_token()
         attempt = 0
         reloaded = False
         auth_retried = False
+        waited = 0.0
         while True:
             rpc_id = self._next_id
             self._next_id += 1
@@ -577,10 +699,16 @@ class SoleonMcpClient:
                 rpc = self._post(payload, token)
             except urllib.error.HTTPError as exc:
                 code = getattr(exc, "code", 0)
+                body = b""
                 try:
-                    exc.read()
+                    body = exc.read() or b""
                 except Exception:
                     pass
+                if code != 401:
+                    more = self._wait_for_wake(self._http_sleep_answer(exc, body), waited)
+                    if more is not None:
+                        waited = more
+                        continue
                 if code == 401:
                     if self._try_refresh(seen=token):
                         token = self._token or token
@@ -598,8 +726,12 @@ class SoleonMcpClient:
             except urllib.error.URLError as exc:
                 raise TransportError("Soleon MCP unreachable: {}".format(getattr(exc, "reason", exc)))
             try:
-                return unwrap_tool_result(rpc)
+                result = unwrap_tool_result(rpc)
             except ToolError as exc:
+                more = self._wait_for_wake(sleeping_env(exc.payload) or sleeping_env(str(exc)), waited)
+                if more is not None:
+                    waited = more
+                    continue
                 # A tool that re-verifies the bearer itself (the admin forwards)
                 # reports an expired token as a tool error with stage "auth",
                 # not as HTTP 401 (2026-11-18: a knowledge-base loop died on
@@ -611,6 +743,14 @@ class SoleonMcpClient:
                     token = self._token or token
                     continue
                 raise
+            # The server's own error answer (`{error, detail, status}`, never a finished call's result, whose
+            # text may mention anything) for a sleeping environment: wait, then ask again.
+            if is_platform_error(result):
+                more = self._wait_for_wake(sleeping_env(result), waited)
+                if more is not None:
+                    waited = more
+                    continue
+            return result
 
 
 # ---------------------------------------------------------------------------

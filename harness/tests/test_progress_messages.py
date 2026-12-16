@@ -134,6 +134,30 @@ def test_the_hook_makes_no_network_call_and_hands_the_check_to_a_worker(tmp_path
                                "result": "3 results", "status": "success"}}
 
 
+def test_no_worker_is_started_while_one_is_checking(tmp_path):
+    """A running worker's next check takes every step finished since (`work`
+    answers "busy" to another), so a new one is never started then: on Windows
+    a step of 9 calls started ~100 processes and held its results 12-25 s
+    (Pluto, 2026-12-06). Once the lock is stale, a worker starts again."""
+    agent_dir = _pulled(tmp_path)
+    transcript = _transcript(tmp_path, RUN)
+    (agent_dir / progress.LOCK_FILE).write_text("990.0")
+    spawned = []
+    assert progress.post_tool(_hook(agent_dir, transcript), spawn=spawned.append, now=lambda: 1000.0) is None
+    assert spawned == [] and not [q for q in agent_dir.iterdir() if q.name.startswith(progress.JOB_PREFIX)]
+    later = 990.0 + progress.LOCK_STALE_S + 1
+    progress.post_tool(_hook(agent_dir, transcript), spawn=spawned.append, now=lambda: later)
+    assert len(spawned) == 1
+
+
+def test_a_ready_message_is_still_shown_while_a_worker_is_checking(tmp_path):
+    agent_dir = _pulled(tmp_path)
+    progress._leave_ready(agent_dir, ("Progress message from Demo: half done", "half done"))
+    (agent_dir / progress.LOCK_FILE).write_text("990.0")
+    out = progress.post_tool(_hook(agent_dir, _transcript(tmp_path, RUN)), spawn=lambda p: None, now=lambda: 1000.0)
+    assert out and "half done" in out["systemMessage"]
+
+
 def test_the_worker_sends_a_check_with_what_happened_and_leaves_the_message_to_be_shown(tmp_path):
     agent_dir = _pulled(tmp_path)
     (agent_dir / "workspace" / "draft.csv").write_text("a,b\n1,2\n", encoding="utf-8")
@@ -364,6 +388,23 @@ def test_the_end_of_the_turn_delivers_every_file_and_shows_a_message_still_in_fl
     assert final == [{"slug": SLUG, "app_env": "dev", "conversation": "c" * 24, "turn": TURN, "final": True}]
     assert not (agent_dir / progress.STATE_FILE).exists() and not (agent_dir / progress.OUTBOX_DIR / TURN).exists()
     assert not (agent_dir / progress.HANDED_FILE).exists() and not (agent_dir / progress.READY_FILE).exists()
+
+
+def test_the_end_of_the_turn_stops_waiting_for_a_final_check_that_never_answers(tmp_path):
+    # The stop hook is killed at 120 s: a final check left pending must not hold it there.
+    agent_dir = _pulled(tmp_path)
+    t = [1000.0]
+    client = FakeClient({
+        "check_agent_progress": [{"state": "pending", "call_id": CALL}],
+        "get_agent_tool_result": [{"state": "pending", "call_id": CALL}] * 500,
+    })
+    checked = []
+
+    def nap(s):
+        t[0] += s
+    progress.finish(agent_dir, TURN, "c" * 24, SLUG, SERVER_URL, platform_tools_used=True,
+                    client_factory=client, now=lambda: t[0], sleep=nap, on_checked=lambda: checked.append(1))
+    assert t[0] - 1000.0 <= progress.FINISH_WAIT_S + 1 and checked == [1]
 
 
 def test_the_end_of_the_turn_delivers_local_files_with_the_setting_off_and_asks_nothing_without_platform_tools(tmp_path):

@@ -95,3 +95,16 @@ def test_a_save_drops_the_drafts_old_upload_key_from_a_file_it_sends(tmp_path):
     assert files["references/1-brief.md"] == {"path": "references/1-brief.md", "enabled": True}
     for f in rebuilt["files"]:
         assert sum(k in f for k in ("content", "staged", "from")) <= 1, f
+
+
+def test_a_save_drops_the_draft_reads_own_notes_on_an_upload(tmp_path):
+    # get_agent_draft adds a link to each staged file, when it expires and whether it is still there. Sent back,
+    # the platform refused the whole save: "files[0] unknown fields ['downloadUrl']" (2026-12-13).
+    filled = pull_agent.fill_live_files([SKILL], LIVE, has_draft=True)
+    doc.write_skills(tmp_path, filled)
+    notes = {"staged": {"key": "staged/flyer/abc", "size": 9}, "expiresAt": "2026-12-20T14:01:50Z",
+             "downloadUrl": "https://example.com/x", "stagedMissing": False, "downloadError": ""}
+    draft = {**SKILL, "files": [{**f, **notes} for f in SKILL["files"]]}
+    (rebuilt,) = doc.read_skills(tmp_path, [draft])
+    for f in rebuilt["files"]:
+        assert not set(f) & {"expiresAt", "downloadUrl", "stagedMissing", "downloadError"}, f

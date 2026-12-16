@@ -1007,6 +1007,9 @@ def materialize(args: argparse.Namespace) -> int:
         # Enforced here, as on Soleon (bin/soleon_message_budget.py): the
         # agent and its local helpers share it; 0 = switched off.
         "messageBudget": message_budget_of(config),
+        # What one message may spend before the wind-down: the budget scaled
+        # by the effort ceiling, as Soleon caps a turn (60% for Swift).
+        "messageWorkingBudget": working_budget_of(config),
         "notEmulated": not_emulated(config, document),
         # The Soleon view where this agent's LOCAL runs show up. They run on
         # the draft session, so the Traces tab files them under "Draft
@@ -1145,6 +1148,12 @@ def message_budget_of(config: Dict[str, Any]) -> int:
         return 0
     raw = loop.get("tokenBudget")
     return int(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0 else 500_000
+
+
+def working_budget_of(config: Dict[str, Any]) -> int:
+    """The budget the local run winds down against (`soleon_message_budget.working_budget`)."""
+    import soleon_message_budget as mb  # bin/ is on sys.path (_import_document_module)
+    return mb.working_budget(config)
 
 
 def not_emulated(config: Dict[str, Any], document: Dict[str, Any]) -> Dict[str, Any]:

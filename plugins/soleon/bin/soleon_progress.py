@@ -87,8 +87,33 @@ def _stderr(msg: str) -> None:
 # The setting, the state, the files handed over
 # ---------------------------------------------------------------------------
 
+#: Set by whatever drives a local run, as a channel request opts in to progress messages on Soleon
+#: (the HTTP channel's `soleon_progress: true`): "1" asks for them, "0" does not.
+PROGRESS_ENV = "SOLEON_PROGRESS"
+#: soleon_activity.ENV: present when an app drives the run (it names the app's activity feed).
+DRIVER_ENV = "SOLEON_ACTIVITY"
+
+
+def opted_in(env: Optional[Dict[str, str]] = None) -> bool:
+    """Whether this run asks for progress messages. On Soleon's HTTP channel they
+    are made only for a request that opts in (`soleon_progress`), so an app
+    that does not ask gets none; a local run asked the platform at every step
+    anyway, 98 decisions for one Flyer Studio request that made none on Soleon
+    (2026-12-12). SOLEON_PROGRESS decides when it is set ("1", "true", "on" or
+    "yes" ask). Unset: a run an app drives (SOLEON_ACTIVITY set) did not ask;
+    an interactive session with no driver keeps the agent's setting."""
+    env = os.environ if env is None else env
+    value = env.get(PROGRESS_ENV)
+    if value is not None and value.strip() != "":
+        return value.strip().lower() in ("1", "true", "on", "yes")
+    return not env.get(DRIVER_ENV)
+
+
 def setting(agent_dir: Path) -> Dict[str, str]:
-    """The pulled config's `loop.progressMessages`, or `{}` when off."""
+    """The pulled config's `loop.progressMessages`, or `{}` when off — or when
+    this run did not ask for progress messages (`opted_in`)."""
+    if not opted_in():
+        return {}
     try:
         config = json.loads((agent_dir / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -555,10 +580,18 @@ def post_tool(hook: Dict[str, Any], spawn: Optional[Callable[[Path], None]] = No
         output = {"systemMessage": "\n".join(r["shown"] for r in ready),
                   "hookSpecificOutput": {"hookEventName": "PostToolUse",
                                          "additionalContext": "\n".join(str(r.get("note") or "") for r in ready)}}
+    stamp = (now or time.time)()
+    if _lock_is_live(agent_dir, stamp):
+        # A worker is checking already, and its next check takes every step
+        # finished since (`work` answers "busy" to any other). Starting one
+        # anyway cost a Python start per tool call for nothing: on Windows a
+        # step of 9 calls started ~100 processes and held its results 12-25 s
+        # (Pluto, 2026-12-06).
+        return output
     job = {"turn": turn_id, "conversation": conversation, "slug": slug, "serverUrl": server_url,
            "agentDir": str(agent_dir), "agentId": hook.get("agent_id"),
            "transcript": hook.get("transcript_path"), "current": current_call(hook)}
-    job_path = agent_dir / "{}{}.json".format(JOB_PREFIX, int(((now or time.time)()) * 1000))
+    job_path = agent_dir / "{}{}.json".format(JOB_PREFIX, int(stamp * 1000))
     try:
         job_path.write_text(json.dumps(job, default=str), encoding="utf-8")
         (spawn or _spawn_worker)(job_path)
@@ -724,12 +757,21 @@ def finish(agent_dir: Path, turn_id: str, conversation: str, slug: str, server_u
                 client = client or (client_factory or SoleonMcpClient)(server_url)
                 envelope = client.call_tool("check_agent_progress", {
                     "slug": slug, "app_env": "dev", "conversation": conversation, "turn": turn_id, "final": True})
-                while isinstance(envelope, dict) and envelope.get("state") == "pending" and envelope.get("call_id"):
+                # Bounded like every other wait here: the stop hook that runs this is killed at 120 s, and
+                # then the turn is never recorded and the app waits the whole 120 s for the answer the agent
+                # already gave (flyer-builder, 2026-12-07: the final check stayed pending and two Carhartt
+                # runs each sat 120 s after their reply).
+                deadline = clock() + FINISH_WAIT_S
+                while (isinstance(envelope, dict) and envelope.get("state") == "pending" and envelope.get("call_id")
+                       and clock() < deadline):
                     nap(1.0)
                     envelope = client.call_tool("get_agent_tool_result",
                                                 {"slug": slug, "app_env": "dev", "call_id": envelope["call_id"]})
                 checked()
                 status, result = _result_of(envelope)
+                if status == "pending":
+                    _stderr("soleon: the platform's final check did not answer within {:.0f} s; the turn's "
+                            "platform-made files were not fetched".format(FINISH_WAIT_S))
                 if status == "done":
                     paths += deliver(agent_dir, state,
                                      [f for f in result.get("files") or [] if isinstance(f, dict)], opener)

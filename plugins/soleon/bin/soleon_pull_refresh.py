@@ -47,6 +47,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import soleon_agent_document as doc  # noqa: E402
+import soleon_owner as owner  # noqa: E402
 from soleon_mcp_client import (  # noqa: E402
     DEFAULT_SERVER_URL,
     SoleonClientError,
@@ -214,6 +215,11 @@ def follow_plugin(agent_dir: Path, pull: Dict[str, Any], runner=subprocess.run, 
     root = current_plugin_root()
     if _same_root(pull.get("pluginRoot"), root):
         return None
+    if pull.get("pluginRoot") and owner.owner_of(pull) != owner.plugin_name_at(root):
+        # Another copy's agent (adopted while its own copy is off): it stays on the copy it was pulled with,
+        # never onto this one. flyer-builder, pulled with soleon-pluto, was moved onto soleon-dev twice by
+        # soleon-dev's hook (2026-12-12), and then ran on dev's server.
+        return None
     display = str(pull.get("displayName") or pull.get("slug") or agent_dir.name)
     try:
         try:
@@ -243,8 +249,13 @@ def refresh(agent_dir: Path, pull: Dict[str, Any], draft_raw: Dict[str, Any], cl
     when a read fails BEFORE anything is written."""
     slug = str(pull.get("slug") or agent_dir.name)
     app_env = str(pull.get("appEnv") or "dev")
-    # The RUNNING plugin, never pull.json's recorded folder (current_plugin_root).
+    # The RUNNING plugin, never pull.json's recorded folder (current_plugin_root) — unless the agent was
+    # pulled with another copy of the plugin (this one only adopted it while that copy is off): then it
+    # stays on that copy's folder.
     plugin_root = current_plugin_root()
+    recorded = pull.get("pluginRoot")
+    if recorded and owner.owner_of(pull) != owner.plugin_name_at(plugin_root) and Path(str(recorded)).is_dir():
+        plugin_root = Path(str(recorded))
     # The subagent file goes where materialize puts it TODAY (the user scope,
     # ~/.claude/agents/), never where an older pull.json says it went. The
     # first version of this hook re-used pull.json's `subagentFile` — a
@@ -313,6 +324,8 @@ def check_agent(agent_dir: Path, client_factory=SoleonMcpClient, runner=subproce
         pull = doc.load_pull(agent_dir)
     except (OSError, json.JSONDecodeError) as exc:
         return "Soleon: {} has an unreadable pull.json ({}); not refreshed.".format(agent_dir.name, exc)
+    if not owner.acts_on(agent_dir, pull):
+        return None  # pulled with another enabled copy of this plugin: that copy's hook checks it
     slug = str(pull.get("slug") or agent_dir.name)
     app_env = str(pull.get("appEnv") or "dev")
     display = str(pull.get("displayName") or slug)

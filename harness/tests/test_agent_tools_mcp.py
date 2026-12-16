@@ -1209,7 +1209,7 @@ def test_a_long_result_comes_in_pages_a_model_can_read():
     """Claude Code files a result over ~50k chars away where a helper cannot
     open it (an 84k-char meeting note, 2026-11-04): every page stays under the
     page size and the pages rebuild the result exactly."""
-    big = "".join("line {}\n".format(i) for i in range(12_000))
+    big = "".join("line {}\n".format(i) for i in range(40_000))
     client = _LinkClient(stored={"op": "tool_call", "callId": "lc_0123456789abcdef01234567",
                                  "turnId": "t1", "sessionId": "ses_x", "tool": "send_email",
                                  "result": big, "elapsed_ms": 12})

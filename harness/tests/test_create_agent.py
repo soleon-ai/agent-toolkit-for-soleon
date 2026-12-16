@@ -595,6 +595,11 @@ def test_the_link_follows_the_server_the_toolkit_is_talking_to():
     assert ca.soleon_links("https://mcp-pluto.soleon.ai/mcp", "x")["agents"].startswith(
         "https://app-pluto.soleon.ai/agents")
     assert ca.soleon_links("https://mcp.soleon.ai/mcp", "x")["agents"].startswith("https://app.soleon.ai/agents")
+    # An organization with its own sign-in: the link stays on that organization's site.
+    assert ca.soleon_links("https://oppizi.mcp-pluto.soleon.ai/mcp", "x")["agents"].startswith(
+        "https://oppizi.app-pluto.soleon.ai/agents")
+    assert ca.soleon_links("https://acme.mcp.soleon.ai/mcp", "x")["agents"].startswith(
+        "https://acme.app.soleon.ai/agents")
 
 
 @pytest.mark.parametrize("url", [

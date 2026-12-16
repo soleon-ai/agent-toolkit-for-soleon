@@ -254,7 +254,7 @@ FETCH = {"name": "web_fetch", "kind": "external", "description": "Fetch.",
 
 
 def test_a_long_result_is_cut_the_platforms_way_and_read_back_with_read_tool_result(tmp_path):
-    big = "".join("line {}\n".format(i) for i in range(12_000))
+    big = "".join("line {}\n".format(i) for i in range(40_000))
     client = _Client(lambda args: big if args["name"] == "web_fetch" else "platform's own node")
     server = _own_server(tmp_path, [READER, FETCH], client=client)
     assert "read_result_page" not in {t["name"] for t in server.published}

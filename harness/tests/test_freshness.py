@@ -62,10 +62,10 @@ def _start(data: Path, root: Path, source="startup", execpath=""):
     return fr.session_start(hook, data, root, {"CLAUDE_CODE_EXECPATH": execpath}, now=NOW)
 
 
-def _work(data, tools=None, opener=None, live=None, now=NOW, runs=()):
+def _work(data, tools=None, opener=None, live=None, now=NOW, runs=(), generated=None):
     return fr.work(data, SESSION, now=now, tools_reader=lambda _url: tools,
                    opener=opener or Opener("1.0.30"), live=live or (lambda _root: None),
-                   runs_reader=lambda: list(runs))
+                   runs_reader=lambda: list(runs), generated=generated or (lambda _root: None))
 
 
 def test_a_failed_daily_knowledge_base_refresh_is_said_once(tmp_path):
@@ -168,8 +168,59 @@ def test_a_live_checkout_behind_origin_main_is_told_to_sync(tmp_path, monkeypatc
         "Soleon toolkit: your live checkout is 3 commit(s) behind origin/main. Run "
         "`python3 C:/Soleon/toolkit-live/harness/dev_live.py sync`, then /reload-plugins."]
     assert _work(data, live=lambda _r: live) == []
-    # A developer's own branch is theirs: no advice to throw it away.
-    assert _work(data, live=lambda _r: {**live, "branch": "feat/x", "tip": "def5678"}) == []
+
+
+def test_a_live_checkout_on_any_branch_behind_origin_main_is_told_once(tmp_path, monkeypatch):
+    """2026-12-12: the live checkout sat on a development branch without main's AHP-1477 fix, unannounced."""
+    data = tmp_path / "data"
+    root = _plugin(tmp_path / "toolkit-live" / "plugins" / "soleon")
+    monkeypatch.setattr(fr, "install_kind", lambda _r, _n: "live")
+    _start(data, root)
+    live = {"top": "C:/Soleon/toolkit-live", "branch": "feat/x", "behind": 2, "tip": "def5678"}
+    assert _work(data, live=lambda _r: live) == [
+        "Soleon toolkit: your live checkout is 2 commit(s) behind origin/main. It is on branch feat/x: merge "
+        "origin/main into it (`git -C C:/Soleon/toolkit-live merge origin/main`), then /reload-plugins."]
+    assert _work(data, live=lambda _r: live) == []
+    # Up to date with main (its merge-base is main's tip): nothing to say.
+    assert _work(data, live=lambda _r: {**live, "behind": 0, "tip": "fff0000"}) == []
+
+
+def test_a_generated_copy_built_from_a_tree_behind_origin_main_is_told_once(tmp_path):
+    data = tmp_path / "data"
+    pluto = _plugin(tmp_path / "pluto", name="soleon-pluto", url="https://mcp-pluto.soleon.ai/mcp")
+    _start(data, pluto)
+    built = {"repo": "C:\\Soleon\\toolkit-live", "commit": "fec9e05abc", "branch": "local-fast-lane-batching",
+             "behind": 1, "tip": "d723c72"}
+    assert _work(data, generated=lambda _r: built) == [
+        "Soleon toolkit: the soleon-pluto copy this session runs was built from fec9e05abc "
+        "(local-fast-lane-batching), 1 commit(s) behind origin/main. Bring that checkout up to origin/main, run "
+        "`python3 C:/Soleon/toolkit-live/harness/dev_live.py copies`, then /reload-plugins."]
+    assert _work(data, generated=lambda _r: built) == []
+    assert _work(data, generated=lambda _r: {**built, "behind": 0, "tip": "e000000"}) == []
+
+
+def test_a_generated_copy_with_no_recorded_source_is_compared_by_version(tmp_path):
+    data = tmp_path / "data"
+    prod = _plugin(tmp_path / "prod", name="soleon-prod", url="https://mcp.soleon.ai/mcp")
+    _start(data, prod)
+    said = _work(data, opener=Opener("9.9.9"), generated=lambda _r: None)
+    assert len(said) == 1 and "Soleon toolkit 9.9.9 is published; the soleon-prod copy" in said[0]
+
+
+def test_the_generated_state_reads_the_copys_record_and_its_checkout(tmp_path, monkeypatch):
+    root = tmp_path / "copy"
+    root.mkdir()
+    assert fr.generated_state(root) is None  # no record: unknown, never guessed
+    (root / fr.BUILT_FROM).write_text(json.dumps({"repo": str(tmp_path), "commit": "abc", "branch": "b"}),
+                                      encoding="utf-8")
+    seen = []
+    monkeypatch.setattr(fr, "_behind_main", lambda repo, commit: seen.append(commit) or {"behind": 4, "tip": "t"})
+    assert fr.generated_state(root) == {"behind": 4, "tip": "t", "repo": str(tmp_path), "commit": "abc",
+                                        "branch": "b"}
+    assert seen == ["abc"]
+    (root / fr.BUILT_FROM).write_text(json.dumps({"repo": str(tmp_path / "gone"), "commit": "abc"}),
+                                      encoding="utf-8")
+    assert fr.generated_state(root) is None  # its checkout is gone
 
 
 # --- the tool check --------------------------------------------------------
@@ -228,11 +279,12 @@ def test_an_old_claude_code_build_is_told_to_reload_the_window_once(tmp_path):
     assert _work(data) == []
 
 
-def test_the_generated_prod_copy_leaves_the_build_and_version_to_the_main_plugin(tmp_path):
+def test_the_generated_prod_copy_leaves_the_build_to_the_main_plugin(tmp_path):
     data = tmp_path / "data"
     prod = _plugin(tmp_path / "prod", name="soleon-prod", url="https://mcp.soleon.ai/mcp")
     _start(data, prod, execpath=_extensions(tmp_path, "2.1.319", "2.1.328"))
-    assert _work(data, opener=Opener("9.9.9")) == []
+    current = {"repo": "C:/x", "commit": "abc", "branch": "main", "behind": 0, "tip": "abc"}
+    assert _work(data, opener=Opener("9.9.9"), generated=lambda _r: current) == []
 
 
 # --- the hand-off to the next prompt ---------------------------------------

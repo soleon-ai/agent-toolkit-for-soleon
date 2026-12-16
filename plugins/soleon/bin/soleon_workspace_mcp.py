@@ -51,16 +51,26 @@ CONTAINER_CONFIG_DIR = "/app/agent-config"
 #: soleon_agent_document.SKILL_META: the pull's record of a skill, next to its SKILL.md.
 SKILL_META_NAME = "skill.json"
 
-#: Per-call page size. The platform tool serves up to 128k chars per read, but
-#: Claude Code refuses any MCP result over MAX_MCP_OUTPUT_TOKENS (default
-#: 25,000 tokens): it spills the result to a file and hands the agent an
-#: "exceeds maximum allowed tokens" error, which the Traces UI then shows as a
-#: failed step. Dense HTML tokenises at ~1.5 chars/token, so a 128k page can
-#: never reach the model here. 30k chars stays under the cap at that density,
-#: and the "(Showing lines a-b of N. Use offset=… to continue.)" tail — the
-#: platform's own paging mechanic — carries the rest, so a whole-file read of
-#: a big file pages instead of failing.
-_READ_MAX_CHARS = 30_000
+#: Per-call page size: the platform tool's own, 128k chars per read. Claude Code
+#: spills a text result over 50,000 characters or MAX_MCP_OUTPUT_TOKENS (default
+#: 25,000 tokens) to a file and hands the agent an error, which the Traces UI
+#: then shows as a failed step; so this was 30k, and a local agent re-read a
+#: 32,407-byte skill file in two parts that the platform agent reads in one
+#: (flyer-builder, 2026-12-12). Every tool this server lists now raises Claude
+#: Code's limit for its own text results to RESULT_META_CHARS
+#: (`_meta["anthropic/maxResultSizeChars"]`, used whatever MAX_MCP_OUTPUT_TOKENS
+#: is), so a 128k page and its "(Showing lines a-b of N. Use offset=… to
+#: continue.)" tail — the platform's own paging mechanic — pass whole.
+_READ_MAX_CHARS = 128_000
+RESULT_SIZE_META_KEY = "anthropic/maxResultSizeChars"
+RESULT_META_CHARS = 150_000
+
+
+def with_result_size(tool: Dict[str, Any]) -> Dict[str, Any]:
+    """A listed tool whose text results Claude Code keeps inline up to RESULT_META_CHARS."""
+    meta = dict(tool.get("_meta") or {}) if isinstance(tool.get("_meta"), dict) else {}
+    meta[RESULT_SIZE_META_KEY] = RESULT_META_CHARS
+    return dict(tool, _meta=meta)
 _READ_DEFAULT_LIMIT = 2000
 _LIST_DEFAULT_MAX = 200
 _IGNORE_DIRS = {
@@ -731,7 +741,8 @@ def handle_message(ws: Workspace, msg: Dict[str, Any], platform: Optional[Platfo
         # a write and a later read of the same path still run in order.
         surface = listed if listed is not None else platform_tools(None)
         return {"jsonrpc": "2.0", "id": msg_id, "result": {
-            "tools": [soleon_parallel.mark_concurrent(t) for t in surface if tools is None or t["name"] in tools]}}
+            "tools": [with_result_size(soleon_parallel.mark_concurrent(t)) for t in surface
+                      if tools is None or t["name"] in tools]}}
     if method == "tools/call":
         name = params.get("name") or ""
         arguments = params.get("arguments") or {}
@@ -822,13 +833,20 @@ def _platform_file_tools(args: Any):
     agent_dir = os.path.dirname(os.path.abspath(args.root))
     entries = [{"name": n, "kind": "external", "description": "", "inputSchema": t["inputSchema"]}
                for t in TOOLS for n in [t["name"]]]
-    turn = (tools_mcp.TurnTracker(None, fixed=args.turn) if args.turn
-            else tools_mcp.TurnTracker(os.path.join(agent_dir, tools_mcp.TURN_FILE_NAME)))
+    turn_file = os.path.join(agent_dir, tools_mcp.TURN_FILE_NAME)
+    turn = (tools_mcp.TurnTracker(None, fixed=args.turn, request_path=turn_file) if args.turn
+            else tools_mcp.TurnTracker(turn_file))
+    client = SoleonMcpClient(args.server_url, credentials_path=args.credentials)
     server = tools_mcp.AgentToolsServer(
-        args.slug, entries, SoleonMcpClient(args.server_url, credentials_path=args.credentials),
+        args.slug, entries, client,
         app_env=args.app_env, page_results=False,
         conversation=tools_mcp.ConversationTracker(os.path.join(agent_dir, ".local-conversation.json")),
         turn=turn)
+    # The person's request goes with this server's calls too (write_file, edit_file …), where Soleon takes it:
+    # without the agent's folder this server never knew that Soleon takes it, and every write of a local
+    # run was flagged "Unrequested changes" (2026-12-12, flyer-builder: 35 of 35 writes). Its writes go
+    # by themselves whenever the agent-tools server's broker cannot be reached.
+    server.request_support = tools_mcp.RequestSupport(agent_dir, client)
     if not args.turn:
         # The agent's own file server: its platform calls join the agent-tools server's batch through the
         # session's broker, so a step that writes a note and fetches a page is one request (soleon_parallel.py).

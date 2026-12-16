@@ -311,6 +311,16 @@ def write_skills(agent_dir: Path, skills: List[Dict[str, Any]]) -> List[str]:
     return written
 
 
+# What a draft read adds to a staged file's entry and a save refuses as unknown fields: the read's own notes on
+# the upload (its link, when it expires, whether it is still there).
+_FILE_READ_NOTES = ("stagedMissing", "expiresAt", "downloadUrl", "downloadError")
+
+
+def _without_read_notes(entry: Dict[str, Any]) -> Dict[str, Any]:
+    """The file entry as a save may send it: the draft read's own notes dropped."""
+    return {k: v for k, v in entry.items() if k not in _FILE_READ_NOTES}
+
+
 def read_skills(agent_dir: Path, snapshot_skills: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
     """Rebuild the document's `skills` list from `skills/*/` — the list replaces
     wholesale on the platform, so every skill dir is one entry, in the pulled
@@ -368,7 +378,7 @@ def read_skills(agent_dir: Path, snapshot_skills: Optional[List[Dict[str, Any]]]
                     text = p.read_text(encoding="utf-8")
                 except UnicodeDecodeError:
                     if rel in prior_files:
-                        files.append(prior_files[rel])
+                        files.append(_without_read_notes(prior_files[rel]))
                     continue
                 if live_files.get(rel) == text_sha(text):
                     # Still the live copy: keep it (path only), never re-send it inline.
@@ -380,14 +390,13 @@ def read_skills(agent_dir: Path, snapshot_skills: Optional[List[Dict[str, Any]]]
                 prev.pop("staged", None)
                 prev.pop("from", None)
             prev["path"] = rel
-            prev.pop("stagedMissing", None)
-            files.append(prev)
+            files.append(_without_read_notes(prev))
         for rel, prev in prior_files.items():
             if rel in on_disk:
                 continue
             if "content" in prev:
                 continue  # text file removed on disk → entry dropped
-            files.append(prev)  # binary the local copy never held → round-trip
+            files.append(_without_read_notes(prev))  # binary the local copy never held → round-trip
         if files:
             entry["files"] = files
         out.append(entry)

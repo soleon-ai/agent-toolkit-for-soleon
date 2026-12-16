@@ -430,9 +430,12 @@ def display_of(entry: Dict[str, Any]) -> str:
 #: and the site's: `soleon[-{env}].{base}` under oppizi.com, `app[-{env}].{base}`
 #: under every other base (the platform's `shared_keys.mcp_host` and
 #: `shared_keys.site_host`: prod drops the suffix, every other env carries it).
+#: An organization with its own sign-in has both under its own label
+#: (`{org}.mcp[-{env}].{base}` and `{org}.app[-{env}].{base}`), and the link keeps it:
+#: the shared site does not know that organization's people.
 #: So the page the person opens is DERIVED from the server this toolkit is
 #: connected to, never assumed.
-_MCP_HOST_RE = re.compile(r"^mcp(?:-(?P<env>[a-z0-9-]+))?\.(?P<base>[a-z0-9-]+(?:\.[a-z0-9-]+)+)$")
+_MCP_HOST_RE = re.compile(r"^(?P<org>[a-z0-9][a-z0-9-]*\.)?mcp(?:-(?P<env>[a-z0-9-]+))?\.(?P<base>[a-z0-9-]+(?:\.[a-z0-9-]+)+)$")
 
 
 def soleon_links(server_url: Optional[str], slug: str) -> Dict[str, str]:
@@ -450,6 +453,7 @@ def soleon_links(server_url: Optional[str], slug: str) -> Dict[str, str]:
     env, base = match.group("env"), match.group("base")
     label = "soleon" if base == "oppizi.com" or base.endswith(".oppizi.com") else "app"
     spa = "{}.{}".format(label, base) if env is None else "{}-{}.{}".format(label, env, base)
+    spa = (match.group("org") or "") + spa
     # `?env=` is the SPA's app-env selector and the shareable form it stamps on
     # every route (`ui/src/state/EnvContext.tsx`). APP_ENV is the partition every
     # call in the plan writes to, so the link opens the agent that was just made.
