@@ -3,7 +3,7 @@
 
     python3 harness/dev_live.py sync          # fast-forward to origin/main, rebuild the prod copy
     python3 harness/dev_live.py prod-copy     # rebuild the prod copy only
-    python3 harness/dev_live.py env-copy --env pluto   # build soleon-pluto, pointed at oppizi.mcp-pluto.soleon.ai
+    python3 harness/dev_live.py env-copy --env pluto   # build soleon-oppizi-pluto, pointed at oppizi.mcp-pluto.soleon.ai
     python3 harness/dev_live.py copies        # rebuild every copy on this machine from this checkout, any branch
     python3 harness/dev_live.py status        # what is live, and how far behind origin/main
 
@@ -67,10 +67,17 @@ _NOT_ENV_COPIES = ("prod",)
 
 
 def env_copy_name(env: str) -> str:
+    """`soleon-{env}`, or `soleon-{org}-{env}` for an env whose copy signs in to one
+    organization's own list. The organization is part of the NAME because Claude
+    Code keeps a running conversation on the server address it started with for a
+    plugin of the same name: a new address under the old name reached nobody until
+    every VS Code window reloaded (Dan, 2026-12-17). A new name is a new plugin,
+    which `/reload-plugins` loads with its own address."""
     if not _ENV_RE.match(env) or env in _NOT_ENV_COPIES:
         raise SystemExit("no env copy for {!r}: prod is `prod-copy`, and an env name is lowercase "
                          "letters, digits and hyphens".format(env))
-    return "soleon-" + env
+    org = _ENV_ORGANIZATION.get(env)
+    return "soleon-{}-{}".format(org, env) if org else "soleon-" + env
 
 
 #: The organization whose own toolkit address an env's copy uses. An organization
@@ -92,10 +99,13 @@ def env_copy_dir(env: str) -> Path:
 def env_copies_on_this_machine(home: Optional[Path] = None) -> List[str]:
     """The envs whose copy was built here before: `sync` rebuilds each one."""
     root = (home or Path.home()) / ".claude"
+    by_org_name = {"{}-{}".format(org, env): env for env, org in _ENV_ORGANIZATION.items()}
     found = []
     for d in sorted(root.glob("soleon-*-marketplace")):
         env = d.name[len("soleon-"):-len("-marketplace")]
-        if env not in _NOT_ENV_COPIES and _ENV_RE.match(env) and (d / ".claude-plugin" / "marketplace.json").is_file():
+        env = by_org_name.get(env, env)
+        if (env not in _NOT_ENV_COPIES and env not in found and _ENV_RE.match(env)
+                and (d / ".claude-plugin" / "marketplace.json").is_file()):
             found.append(env)
     return found
 

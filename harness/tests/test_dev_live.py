@@ -181,14 +181,15 @@ def test_sync_never_moves_a_checkout_it_could_lose_work_in(monkeypatch, state, s
     assert says in str(exc.value) and moved == []
 
 
-@pytest.mark.parametrize("env,url", [
-    ("pluto", "https://oppizi.mcp-pluto.soleon.ai/mcp"),  # Oppizi signs in at its own address
-    ("dev", "https://mcp-dev.soleon.ai/mcp"),
+@pytest.mark.parametrize("env,name,url", [
+    # Oppizi signs in at its own address, under a name of its own (Dan, 2026-12-17: the old
+    # soleon-pluto name kept every running conversation on the shared address).
+    ("pluto", "soleon-oppizi-pluto", "https://oppizi.mcp-pluto.soleon.ai/mcp"),
+    ("dev", "soleon-dev", "https://mcp-dev.soleon.ai/mcp"),
 ])
-def test_an_env_copy_is_the_plugin_renamed_and_pointed_at_that_env(tmp_path, env, url):
+def test_an_env_copy_is_the_plugin_renamed_and_pointed_at_that_env(tmp_path, env, name, url):
     """Dan, 2026-12-11: a copy for Pluto, so the main plugin stays on dev; and a dev copy, for a machine
     that runs the copies with the main plugin switched off (2026-12-12)."""
-    name = "soleon-" + env
     target = dev_live.build_env_copy(env, tmp_path)
     assert target == tmp_path / "plugins" / name
     _assert_is_the_plugin_for(target, name)
@@ -214,10 +215,12 @@ def test_no_env_copy_for_prod_or_a_bad_name(tmp_path, env):
 
 def test_sync_finds_the_env_copies_built_here_before(tmp_path):
     for env in ("pluto", "sparta", "dev"):
-        dev_live.build_env_copy(env, tmp_path / ".claude" / "soleon-{}-marketplace".format(env))
+        dev_live.build_env_copy(env, tmp_path / ".claude" / (dev_live.env_copy_name(env) + "-marketplace"))
     dev_live.build_prod_copy(tmp_path / ".claude" / "soleon-prod-marketplace")
     (tmp_path / ".claude" / "soleon-empty-marketplace").mkdir()
     assert dev_live.env_copies_on_this_machine(tmp_path) == ["dev", "pluto", "sparta"]
+    # Pluto's copy lives in soleon-oppizi-pluto-marketplace and is still found as Pluto's.
+    assert (tmp_path / ".claude" / "soleon-oppizi-pluto-marketplace" / ".claude-plugin").is_dir()
 
 
 def test_the_installed_env_copy_is_refreshed_and_only_its_own(tmp_path):
