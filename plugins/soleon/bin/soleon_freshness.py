@@ -38,9 +38,11 @@ import hashlib
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -72,6 +74,25 @@ def vkey(version: str) -> Tuple[int, ...]:
 # What the session runs
 # ---------------------------------------------------------------------------
 
+#: The person's Claude Code settings: `pluginConfigs["<plugin>@<marketplace>"].options`
+#: holds a server_url they set, which wins over the plugin's default.
+SETTINGS = Path.home() / ".claude" / "settings.json"
+
+
+def server_setting(name: str, settings: Optional[Path] = None) -> str:
+    """The server_url the person set for this plugin, or "" when none is set."""
+    try:
+        configs = json.loads((settings or SETTINGS).read_text(encoding="utf-8")).get("pluginConfigs") or {}
+    except (OSError, ValueError, AttributeError):
+        return ""
+    for key, value in configs.items():
+        if str(key).split("@", 1)[0] == name and isinstance(value, dict):
+            url = (value.get("options") or {}).get("server_url")
+            if isinstance(url, str) and url.strip():
+                return url.strip()
+    return ""
+
+
 def plugin_info(root: Path) -> Dict[str, Any]:
     """Name, version, server and install kind of the plugin the session loaded."""
     manifest = json.loads((root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
@@ -83,7 +104,8 @@ def plugin_info(root: Path) -> Dict[str, Any]:
     except (OSError, ValueError, StopIteration):
         pass
     if "${user_config.server_url}" in server or not server:
-        server = str(((manifest.get("userConfig") or {}).get("server_url") or {}).get("default") or "")
+        server = (server_setting(str(manifest.get("name") or ""))
+                  or str(((manifest.get("userConfig") or {}).get("server_url") or {}).get("default") or ""))
     return {"name": str(manifest.get("name") or ""), "version": str(manifest.get("version") or ""),
             "server": server, "root": str(root), "kind": install_kind(root, str(manifest.get("name") or ""))}
 
@@ -211,6 +233,22 @@ def server_tools(server: str, client_factory: Optional[Callable[..., Any]] = Non
     return fingerprint(tools) if isinstance(tools, list) else None
 
 
+def unresolvable_host(server: str) -> Optional[str]:
+    """The server's host name when it has no address at all (the name is dead),
+    else None. Only a failed name lookup counts: a server that is down, or a
+    person who is not signed in, is not this (and says nothing here)."""
+    host = urllib.parse.urlsplit(server).hostname or ""
+    if not host:
+        return None
+    try:
+        socket.getaddrinfo(host, 443)
+    except socket.gaierror:
+        return host
+    except OSError:
+        return None
+    return None
+
+
 # ---------------------------------------------------------------------------
 # State files (one per session, all under the plugin's data folder)
 # ---------------------------------------------------------------------------
@@ -304,6 +342,20 @@ def tools_advice(state: Dict[str, Any], current: Dict[str, str]) -> Optional[str
             "plugin:{}:soleon, choose Reconnect.".format("; ".join(parts), state["plugin"]["name"]))
 
 
+def server_advice(state: Dict[str, Any], host: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """A session whose server name does not exist: every Soleon tool in it fails
+    with ENOTFOUND, and nothing said why (2026-12-11: a conversation started on
+    mcp-dev.oppizi.com after dev moved to soleon.ai worked around it all day)."""
+    if not host:
+        return None, None
+    server = state["plugin"]["server"]
+    return ("Soleon toolkit: this conversation's Soleon server {} cannot be found ({} has no address), "
+            "so every Soleon tool in it fails. A conversation reads the address when it starts, from "
+            "server_url in your Claude Code settings (else the plugin's default): correct it there if "
+            "it is wrong, then start a new conversation, because /reload-plugins keeps the old "
+            "address.".format(server, host), "server:" + server)
+
+
 def refresh_runs() -> List[Dict[str, Any]]:
     """The last run of each knowledge base's daily local refresh (soleon_kb_refresh.py)."""
     try:
@@ -349,7 +401,8 @@ def work(data: Path, session: str, now: Optional[float] = None,
          tools_reader: Callable[[str], Optional[Dict[str, str]]] = server_tools,
          opener: Callable[..., Any] = urllib.request.urlopen,
          live: Callable[[Path], Optional[Dict[str, Any]]] = live_state,
-         runs_reader: Callable[[], List[Dict[str, Any]]] = refresh_runs) -> List[str]:
+         runs_reader: Callable[[], List[Dict[str, Any]]] = refresh_runs,
+         resolver: Callable[[str], Optional[str]] = unresolvable_host) -> List[str]:
     """One round of checks; returns (and leaves for the next prompt) any advice."""
     now = time.time() if now is None else now
     lock = data / "fresh-{}.lock".format(session)
@@ -371,7 +424,9 @@ def work(data: Path, session: str, now: Optional[float] = None,
                 if said:
                     lines.append(said)
                     state["tools"] = current  # once per change: the next diff starts here
-        checks = [plugin_advice(state, data, now, opener, live) + ("plugin",),
+        dead = resolver(state["plugin"]["server"]) if current is None and state["plugin"]["server"] else None
+        checks = [server_advice(state, dead) + ("server",),
+                  plugin_advice(state, data, now, opener, live) + ("plugin",),
                   build_advice(state) + ("build",)]
         checks += [advice + ("kbrefresh:" + kb,) for kb, advice in refresh_advice(state, runs)]
         for advice, key, slot in checks:
