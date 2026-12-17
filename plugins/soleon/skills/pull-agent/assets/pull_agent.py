@@ -119,6 +119,23 @@ def effort_of(config: Dict[str, Any]) -> Optional[str]:
 # Inputs
 # ---------------------------------------------------------------------------
 
+def _signed_in_person(server_url: str) -> Optional[str]:
+    """Who this machine is signed in to `server_url` as (bin/ is on sys.path by
+    now), or None when there is no readable sign-in: the copy is then not
+    checked for a later change of person, never refused."""
+    try:
+        from soleon_mcp_client import TOKEN_ENV_VAR, CredentialStore, token_person
+    except ImportError:
+        return None
+    if os.environ.get(TOKEN_ENV_VAR):
+        return token_person(os.environ[TOKEN_ENV_VAR])
+    try:
+        entry = CredentialStore().find_entry(server_url)  # a read: never renews a token
+    except (OSError, ValueError):
+        return None
+    return token_person(str((entry or {}).get("accessToken") or ""))
+
+
 def _load_optional(doc, path: Path) -> Any:
     if not path.is_file():
         return None
@@ -969,6 +986,9 @@ def materialize(args: argparse.Namespace) -> int:
         "model": args.model,
         "platformModel": platform_model or None,
         "serverUrl": args.server_url,
+        # Whose draft this copy holds: drafts are per person, and a later save or refresh under another
+        # sign-in is refused (soleon_agent_document.other_person).
+        "pulledAs": _signed_in_person(args.server_url),
         "namespace": namespace,
         "pluginRoot": str(plugin_root),
         "subagentFile": str(main_path),

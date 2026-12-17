@@ -54,6 +54,7 @@ from soleon_mcp_client import (  # noqa: E402
     await_control,
     describe_error,
     is_platform_error,
+    person_of,
 )
 
 EXIT_OK = 0
@@ -319,6 +320,9 @@ def check_agent(agent_dir: Path, client_factory=SoleonMcpClient, runner=subproce
 
     try:
         client = client_factory(str(pull.get("serverUrl") or DEFAULT_SERVER_URL))
+        refused = doc.other_person(pull, person_of(client), "Checking {} against the platform".format(display))
+        if refused:
+            return refused  # never refresh this copy from another person's draft
         draft_raw = doc.unwrap(client.call_tool("get_agent_draft", {"slug": slug, "app_env": app_env}))
     except SoleonClientError as exc:
         return _joined(follow_plugin(agent_dir, pull, runner),

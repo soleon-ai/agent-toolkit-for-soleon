@@ -376,8 +376,41 @@ def _is_auth_failure(exc: Exception) -> bool:
     return any(marker in text.lower() for marker in _AUTH_FAILURE_TEXT)
 
 
+def token_person(token: str) -> Optional[str]:
+    """The person a Soleon access token was issued to (its `sub`), read from the
+    token's payload without verifying it: a label for "who is this sign-in",
+    never an authorization decision (the server verifies every call). None for
+    anything that is not a readable JWT."""
+    import base64
+    parts = str(token or "").split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        seg = parts[1] + "=" * (-len(parts[1]) % 4)
+        sub = json.loads(base64.urlsafe_b64decode(seg.encode("ascii"))).get("sub")
+    except (ValueError, AttributeError, UnicodeError):
+        return None
+    return sub if isinstance(sub, str) and sub else None
+
+
+def person_of(client: Any) -> Optional[str]:
+    """Who `client` acts as, or None when it cannot say (a test double, no
+    sign-in): callers then skip the check, never guess."""
+    person = getattr(client, "person", None)
+    if not callable(person):
+        return None
+    try:
+        return person()
+    except SoleonClientError:
+        return None
+
+
 class SoleonMcpClient:
     """`call_tool(name, arguments)` against the stateless Soleon MCP."""
+
+    def person(self) -> Optional[str]:
+        """The person this client's sign-in belongs to (the token's `sub`)."""
+        return token_person(self._resolve_token())
 
     def __init__(
         self,

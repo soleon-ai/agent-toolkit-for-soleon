@@ -488,6 +488,29 @@ def save_pull(agent_dir: Path, pull: Dict[str, Any]) -> None:
     dump_json(agent_dir / PULL_JSON, pull)
 
 
+def other_person(pull: Dict[str, Any], person: Optional[str], doing: str) -> Optional[str]:
+    """Why `doing` must not go ahead when the sign-in now in use belongs to a
+    different person from the one this copy was pulled as, else None.
+
+    Drafts are per person, so a save would land in the other person's draft
+    and a refresh would replace the local copy with the other person's view.
+    2026-12-11: a second plugin copy signed in to Pluto as another account,
+    the client took that newer sign-in, and Flyer Builder's draft (all of a
+    day's edits) looked deleted: it was the first person's draft all along.
+    A copy pulled before `pulledAs` existed, or a sign-in that cannot say
+    who it is, is not checked."""
+    was = str(pull.get("pulledAs") or "")
+    if not was or not person or person == was:
+        return None
+    slug = str(pull.get("slug") or "")
+    return ("Soleon: {doing} was stopped. This local copy of {name} holds the draft of the person it was pulled as "
+            "({was}), but {server} now signs you in as another person ({now}), and drafts are per person, so it would "
+            "use that person's draft instead. Sign in to that server as the person who pulled it (/mcp), or re-run "
+            "/pull-agent {slug} to work as the new one (unsaved local edits are replaced).").format(
+                doing=doing, name=pull.get("displayName") or slug, was=was[:8], now=person[:8],
+                server=pull.get("serverUrl") or "the server", slug=slug)
+
+
 def load_snapshot_document(agent_dir: Path) -> Dict[str, Any]:
     """The pulled flat document (`.pull/draft.json`'s `agent`)."""
     try:
