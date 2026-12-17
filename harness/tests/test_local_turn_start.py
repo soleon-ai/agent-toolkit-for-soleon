@@ -318,6 +318,49 @@ def test_without_a_final_text_the_capture_is_the_request(tmp_path):
     assert client.calls[0][1]["request"] == "Make a flyer for Chipotle."
 
 
+def _conversation(agent_dir):
+    return json.loads((agent_dir / ".local-conversation.json").read_text(encoding="utf-8"))
+
+
+def test_a_new_run_is_a_new_conversation_even_right_after_another(tmp_path):
+    """Each new conversation on the platform is its own session: a new run never continues the last
+    run's conversation (2026-12-01: three Flyer Studio designs in a row shared one platform session)."""
+    import time as _time
+    agent_dir = _pulled(tmp_path)
+    (agent_dir / ".local-conversation.json").write_text(json.dumps({"conversation": "c" * 24,
+                                                                     "lastCallAt": _time.time() - 30}))
+    client = _Client(dict(RESULT))
+    _start(tmp_path, client)
+    new = client.calls[0][1]["conversation"]
+    assert new != "c" * 24 and len(new) == 24 and _conversation(agent_dir)["conversation"] == new
+
+
+def test_a_conversation_an_app_prepared_for_the_next_run_is_taken_once(tmp_path):
+    """An app that warms the run's platform session while Claude Code starts names the conversation it
+    warmed (`nextRun`); the new run takes it, and the mark is gone afterwards."""
+    import time as _time
+    agent_dir = _pulled(tmp_path)
+    (agent_dir / ".local-conversation.json").write_text(json.dumps({"conversation": "w" * 24, "nextRun": True,
+                                                                     "lastCallAt": _time.time()}))
+    client = _Client(dict(RESULT))
+    _start(tmp_path, client)
+    assert client.calls[0][1]["conversation"] == "w" * 24
+    assert "nextRun" not in _conversation(agent_dir)
+
+
+def test_a_resumed_run_keeps_its_conversation(tmp_path):
+    import time as _time
+    agent_dir = _pulled(tmp_path)
+    (agent_dir / ".local-conversation.json").write_text(json.dumps({"conversation": "r" * 24,
+                                                                     "lastCallAt": _time.time() - 30}))
+    transcript = tmp_path / "agent-a1.jsonl"
+    transcript.write_text(json.dumps({"message": {"role": "user", "content": "Make a flyer."}}) + "\n"
+                          + json.dumps({"message": {"role": "user", "content": "Make the headline bigger."}}) + "\n")
+    client = _Client(dict(RESULT))
+    _start(tmp_path, client, request=None, transcript=transcript)
+    assert client.calls[0][1]["conversation"] == "r" * 24
+
+
 def test_a_stale_capture_is_not_this_runs_request(tmp_path):
     agent_dir = _pulled(tmp_path)
     (agent_dir / hooks.REQUEST_FILE).write_text(json.dumps({"request": "old", "at": 1_000.0}))
