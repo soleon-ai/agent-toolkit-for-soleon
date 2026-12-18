@@ -25,7 +25,7 @@ def test_the_committed_copy_is_what_the_generator_writes():
 def test_the_server_is_production_written_out_with_the_same_scope_pin():
     server = json.loads((COPY / ".mcp.json").read_text())["mcpServers"]["soleon"]
     assert server["type"] == "http"
-    assert server["url"] == PROD_URL == "https://mcp.oppizi.com/mcp"
+    assert server["url"] == PROD_URL == "https://mcp.soleon.ai/mcp"
     assert "${" not in json.dumps(server), "claude.ai Chat ignores a server whose URL holds a reference"
     source = json.loads((SOURCE / ".mcp.json").read_text())["mcpServers"]["soleon"]
     assert server["oauth"] == source["oauth"]

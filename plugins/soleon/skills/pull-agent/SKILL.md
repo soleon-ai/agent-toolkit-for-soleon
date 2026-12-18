@@ -33,7 +33,7 @@ block, (3) the single next action. Never show a raw traceback alone.
 Resolve `$ASSETS` = this skill's `assets/` directory and `$PLUGIN` = the
 plugin root (two levels above `skills/pull-agent/`). `$SOLEON_MCP_URL` = the
 URL the plugin's `.mcp.json` server points at: the plugin user config
-`server_url` when set, else `https://mcp-dev.oppizi.com/mcp` — the SAME
+`server_url` when set, else `https://mcp-dev.soleon.ai/mcp` — the SAME
 server the `soleon` MCP tools you call below are connected to.
 `$DIR` = `.soleon/agents/<slug>` (project-relative; pass its ABSOLUTE path to
 the script).

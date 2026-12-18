@@ -45,7 +45,7 @@ Sign-in is OAuth: the first request opens the flow in your browser (or run
 `claude mcp login`). There is no token to paste.
 
 The plugin takes an optional **Soleon MCP server URL**, defaulting to the dev
-system (`https://mcp-dev.oppizi.com/mcp`). Use the stage-less custom-domain form;
+system (`https://mcp-dev.soleon.ai/mcp`). Use the stage-less custom-domain form;
 a URL carrying an API-Gateway stage path breaks OAuth discovery.
 
 ### Prerequisites
@@ -79,7 +79,7 @@ with the same token is refused.
 In claude.ai: **Customize > Plugins > Add marketplace**, enter
 `soleon-ai/agent-toolkit-for-soleon`, then install **Soleon** (`soleon-chat`) and
 connect its Soleon connector. It connects to the production system
-(`https://mcp.oppizi.com/mcp`); local agent runs, hooks and the skills that run
+(`https://mcp.soleon.ai/mcp`); local agent runs, hooks and the skills that run
 scripts on your machine are in the Claude Code plugin only.
 
 As of 2026-12-04, Soleon's sign-in accepts only Claude Code, so the connector

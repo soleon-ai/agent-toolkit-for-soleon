@@ -28,10 +28,10 @@ def test_the_prod_copy_is_the_plugin_renamed_and_pointed_at_prod(tmp_path):
     source = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
     assert manifest["name"] == "soleon-prod"
     assert manifest["version"] == source["version"]
-    assert manifest["userConfig"]["server_url"]["default"] == "https://mcp.oppizi.com/mcp"
+    assert manifest["userConfig"]["server_url"]["default"] == "https://mcp.soleon.ai/mcp"
 
     mcp = json.loads((target / ".mcp.json").read_text(encoding="utf-8"))
-    assert {e["url"] for e in mcp["mcpServers"].values()} == {"https://mcp.oppizi.com/mcp"}
+    assert {e["url"] for e in mcp["mcpServers"].values()} == {"https://mcp.soleon.ai/mcp"}
     source_mcp = json.loads((PLUGIN / ".mcp.json").read_text(encoding="utf-8"))
     assert [e["oauth"] for e in mcp["mcpServers"].values()] == [
         e["oauth"] for e in source_mcp["mcpServers"].values()]

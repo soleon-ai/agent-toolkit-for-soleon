@@ -53,7 +53,7 @@ def _server(tmp_path, *, gate=None, started=None, tools=(), grace_s=0.2):
     started = [] if started is None else started
     runner = shim.LocalDelegateRunner(
         delegates=shim.load_delegates(str(tmp_path)), slug=SLUG, tools_path=str(tmp_path / "tools.json"),
-        server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet", binary="/opt/claude",
+        server_url="https://mcp-dev.soleon.ai/mcp", model="sonnet", binary="/opt/claude",
         popen=lambda cmd, **kw: _Proc(gate, started))
     background = bgm.BackgroundCalls(str(tmp_path), grace_s=grace_s)
     server = shim.AgentToolsServer(SLUG, list(tools), client=None, delegate_runner=runner,

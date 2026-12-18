@@ -267,7 +267,7 @@ def _runner(agent_dir, events=None, calls=None):
             stdout, stderr, returncode = json.dumps(FINAL), "", 0
         return P()
     return shim.LocalWorkerRunner(slug=SLUG, tools_path=str(agent_dir / "tools.json"),
-                                  server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet",
+                                  server_url="https://mcp-dev.soleon.ai/mcp", model="sonnet",
                                   binary="/opt/claude", runner=fake_run, popen=fake_popen), calls
 
 
@@ -300,7 +300,7 @@ def test_a_spawn_worker_keeps_its_event_stream_and_stops_at_its_own_cap(tmp_path
         calls.append(cmd)
         return _Popen([_assistant("m1", 30000), FINAL], cmd, calls, agent_dir / mb.LEDGER_NAME)
     worker = shim.LocalSpawnWorker(slug=SLUG, tools_path=str(agent_dir / "tools.json"),
-                                   server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet", binary="/opt/claude",
+                                   server_url="https://mcp-dev.soleon.ai/mcp", model="sonnet", binary="/opt/claude",
                                    popen=fake_popen, timeout_s=shim.SPAWN_WORKER_TIMEOUT_S)
     out = worker.spawn("review the pictures", turn="t1")
     assert json.loads(out["content"][0]["text"]) == {"workerResult": "3 unread"}

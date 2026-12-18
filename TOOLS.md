@@ -10,19 +10,18 @@ permissions, so a person with fewer permissions may see fewer tools than this pa
 This page was checked against the lists the dev and production servers returned to a
 platform admin on 2026-12-04. To see your own list, run
 `python3 plugins/soleon/scripts/soleon_call.py --list` (add
-`--server-url https://mcp.oppizi.com/mcp` for the production system).
+`--server-url https://mcp.soleon.ai/mcp` for the production system).
 
 **Authentication:** every tool requires a Soleon Cognito bearer token, verified by the
 server. Access follows platform roles (platform admins see everything; members see the
 agents they hold a role on). Many reads are platform-admin only.
 
-**Dev and production systems differ:** the production server (`https://mcp.oppizi.com/mcp`)
-lists 268 tools; the dev server (`https://mcp-dev.oppizi.com/mcp`) lists 261. The seven
-tools that act on staging or production are listed only by the production server; they
-are marked *production server only* below. Every other tool, and every tool description,
+**Dev and production systems differ:** the production server (`https://mcp.soleon.ai/mcp`)
+lists 281 tools. The dev server (`https://mcp-dev.soleon.ai/mcp`) leaves out the ones
+marked *production server only* below. Every other tool, and every tool description,
 is the same on both.
 
-## Current tools (268)
+## Current tools (281)
 
 ### Agents — find, read and look after
 
@@ -159,7 +158,8 @@ until `deploy_agent_draft`.
 | `set_eval_criterion` | Add or reword one eval criterion (session or request level) on the draft. |
 | `remove_eval_criterion` | Remove one eval criterion from the draft. |
 | `set_eval_scoring` | Tune online-eval scoring on the draft: how often each level is scored and the judge's effort. |
-| `run_eval` | Start an eval run — single or side by side — against draft, deployed or past versions. Every case costs a full agent session. |
+| `run_eval_checks` | Start a small eval run (at most 5 agent runs: evals × repeats), single or side by side, against draft, deployed or past versions. Every case costs a full agent session. |
+| `run_eval_suite` | The same run without the cap: the full list before a release. |
 | `get_eval_run` | One eval run's detail by run id; poll while status is `running`. The answer carries a bearer token. |
 | `list_eval_runs` | An agent's eval runs, newest first, with side tallies and the trend. |
 | `get_eval_artifact` | One stored artifact of one eval in a run: the agent's reply, the judge's answer, or another stored part. |
@@ -186,6 +186,7 @@ until `deploy_agent_draft`.
 |---|---|
 | `list_agent_tools` | The tools this agent's session registers — name, description, input schema, whether a human must approve it, and whether it acts on the agent workspace or an external system. Runs on your dev draft test-chat session; the result carries `tracesUrl`. |
 | `call_agent_tool` | Run ONE of the agent's registered tools on the platform with your own credentials and the agent's tool policy, as the Test Chat would. Approval-gated tools refuse until `approved=true`. |
+| `call_approved_agent_tool` | The same call for a tool marked "requires approval", sent as approved: only after the person said yes to this exact call. *Production server only.* |
 | `call_agent_tools` | Run several of the agent's tools together (1 to 16), the way the agent's own loop runs the calls of one step. |
 | `get_agent_tool_result` | Poll a pending local-control call by `call_id` until it is done. Only your own calls are visible. |
 | `get_agent_system_prompt` | The system prompt the platform builds for YOU on this agent, from your draft (else the deployed dev config). |
@@ -209,17 +210,22 @@ skill drives them — you rarely call them by hand.
 | `list_channel_instances` | The platform's channel instances with probe status (credential values never returned). |
 | `get_channel_instance` | One channel instance by its `ci_…` id: name, type, probe status, workspace and app identity. |
 | `get_agent_channels` | One agent's channel bindings in one environment, the instances it could bind to, and each lemlist binding's campaign matchers. |
-| `bind_agent_channel` | Bind an agent to a channel instance (deploy mode passive or instant). |
-| `unbind_agent_channel` | Unbind an agent from a channel instance (deploy mode passive or instant). |
-| `set_agent_channel_matchers` | Replace the campaign matchers on an existing lemlist binding without unbinding it. |
+| `bind_agent_channel_development` | Bind an agent to a channel instance on dev (deploy mode passive or instant). |
+| `bind_agent_channel_production` | The same on staging or prod. *Production server only.* |
+| `unbind_agent_channel_development` | Unbind an agent from a channel instance on dev (deploy mode passive or instant). |
+| `unbind_agent_channel_production` | The same on staging or prod. *Production server only.* |
+| `set_agent_channel_matchers_development` | Replace the campaign matchers on an existing lemlist binding on dev without unbinding it. |
+| `set_agent_channel_matchers_production` | The same on staging or prod. *Production server only.* |
 
 ### Tool Library
 
 | Tool | What it does |
 |---|---|
 | `get_tool_policy` | Read a Tool Library policy: the platform-wide settings for one integration that every agent using it inherits. Admin only. |
-| `patch_tool_policy` | Change a Tool Library policy, field by field. Platform-wide: it changes every agent that uses the integration. |
-| `set_tool_argument_binding` | Bind or unbind one argument of one Library tool to a field of the calling channel or agent, platform-wide. |
+| `patch_tool_policy_development` | Change a Tool Library policy on dev, field by field: it changes every dev agent that uses the integration. |
+| `patch_tool_policy_everywhere` | The same policy change in every environment, production included. *Production server only.* |
+| `set_tool_argument_binding_development` | Bind or unbind one argument of one Library tool to a field of the calling channel or agent, on dev. |
+| `set_tool_argument_binding_everywhere` | The same binding in every environment, production included. *Production server only.* |
 
 ### Custom MCPs
 
@@ -235,12 +241,15 @@ skill drives them — you rarely call them by hand.
 | `generate_tool_code` | Generate a tool's Python `execute()` body from a plain-language prompt. |
 | `test_custom_mcp_tool` | Run one tool against the live test runtime (draft tools included); write-capable tools need `confirmed_writes=true`. Platform admins only. |
 | `diagnose_custom_mcp_failure` | Diagnose a failing tool test — pass the errored `test_custom_mcp_tool` response body as it came back. |
-| `publish_custom_mcp` | Publish a server's draft as the next version. Platform admins only. |
-| `promote_custom_mcp` | Promote a server one tier (dev to staging, or staging to prod) — version-bound. |
-| `set_custom_mcp_lifecycle` | Activate or deactivate a server in one environment (deactivation deletes nothing). |
+| `publish_custom_mcp_development` | Publish a server's draft as the next version on dev. Platform admins only. |
+| `publish_custom_mcp_production` | The same publish for staging or prod. *Production server only.* |
+| `promote_custom_mcp_to_staging` | Promote a server from dev to staging — version-bound. |
+| `promote_custom_mcp_to_production` | Promote a server from staging to prod — version-bound. *Production server only.* |
+| `set_custom_mcp_lifecycle_development` | Activate or deactivate a server on dev (deactivation deletes nothing). |
+| `set_custom_mcp_lifecycle_production` | The same on staging or prod. *Production server only.* |
 | `list_custom_mcp_connections` | The data-source connections in an environment (credentials never returned — auth type only). |
 | `get_custom_mcp_connection` | One data-source connection: name, type, Base URL, auth type and its cached OpenAPI summary. |
-| `update_custom_mcp_connection` | Fix a REST connection: its name, Base URL or related settings. |
+| `update_custom_mcp_connection_everywhere` | Fix a REST connection: its name, Base URL or related settings, in every environment that uses it. *Production server only.* |
 
 ### Knowledge
 
@@ -305,6 +314,8 @@ The tag list is one list shared by agents and Business Center tickets.
 |---|---|
 | `search_system_reference` | Search Soleon's own reviewed documentation of how the platform works. |
 | `get_system_reference_topic` | Read one System Reference topic in full, with its parent and child topics and default values. |
+| `find_link_targets` | Find the page or record in Soleon that a link should point to. |
+| `build_link` | Build the Soleon web address for one page or record. |
 
 ### Governance
 
@@ -322,6 +333,7 @@ The tag list is one list shared by agents and Business Center tickets.
 | `update_ticket` | Edit a ticket — content fields for its author or an admin; score overrides are admin-only. |
 | `delete_ticket` | PERMANENTLY delete a ticket and every vote, comment and reaction under it. |
 | `set_ticket_stage` | Move a ticket to a stage: Submitted idea, Discovery, Spec, Build, Test or Launch. |
+| `launch_ticket_production` | Launch a ticket, which puts its linked agent live in production. *Production server only.* |
 | `set_ticket_archived` | Archive or unarchive a ticket (hidden, nothing deleted). |
 | `start_ticket_configuration` | Start the Configuration agent's run for a ticket at Build, or start it again after it failed. |
 | `add_ticket_target` | Add an agent to the list of agents a ticket updates. |

@@ -50,7 +50,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional
 
-DEFAULT_SERVER_URL = "https://mcp-dev.oppizi.com/mcp"
+DEFAULT_SERVER_URL = "https://mcp-dev.soleon.ai/mcp"
 DEFAULT_CREDENTIALS_PATH = os.path.join("~", ".claude", ".credentials.json")
 #: Claude Code's macOS Keychain item (generic password; account = login user).
 KEYCHAIN_SERVICE = "Claude Code-credentials"

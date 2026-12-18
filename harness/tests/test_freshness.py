@@ -32,7 +32,7 @@ def _plugin(root: Path, name="soleon", version="1.0.30", url="${user_config.serv
     (root / ".claude-plugin").mkdir(parents=True)
     (root / ".claude-plugin" / "plugin.json").write_text(json.dumps({
         "name": name, "version": version,
-        "userConfig": {"server_url": {"default": "https://mcp-dev.oppizi.com/mcp"}}}), encoding="utf-8")
+        "userConfig": {"server_url": {"default": "https://mcp-dev.soleon.ai/mcp"}}}), encoding="utf-8")
     (root / ".mcp.json").write_text(json.dumps({"mcpServers": {"soleon": {"url": url}}}), encoding="utf-8")
     return root
 
@@ -121,10 +121,10 @@ def test_the_newest_build_is_the_highest_installed_for_the_same_platform(tmp_pat
 
 
 def test_the_server_is_the_plugin_setting_default_unless_mcp_json_names_one(tmp_path):
-    assert fr.plugin_info(_plugin(tmp_path / "a"))["server"] == "https://mcp-dev.oppizi.com/mcp"
-    prod = _plugin(tmp_path / "b", name="soleon-prod", url="https://mcp.oppizi.com/mcp")
+    assert fr.plugin_info(_plugin(tmp_path / "a"))["server"] == "https://mcp-dev.soleon.ai/mcp"
+    prod = _plugin(tmp_path / "b", name="soleon-prod", url="https://mcp.soleon.ai/mcp")
     info = fr.plugin_info(prod)
-    assert info["server"] == "https://mcp.oppizi.com/mcp" and info["kind"] == "generated"
+    assert info["server"] == "https://mcp.soleon.ai/mcp" and info["kind"] == "generated"
 
 
 def test_a_cache_install_is_a_copy(tmp_path):
@@ -230,7 +230,7 @@ def test_an_old_claude_code_build_is_told_to_reload_the_window_once(tmp_path):
 
 def test_the_generated_prod_copy_leaves_the_build_and_version_to_the_main_plugin(tmp_path):
     data = tmp_path / "data"
-    prod = _plugin(tmp_path / "prod", name="soleon-prod", url="https://mcp.oppizi.com/mcp")
+    prod = _plugin(tmp_path / "prod", name="soleon-prod", url="https://mcp.soleon.ai/mcp")
     _start(data, prod, execpath=_extensions(tmp_path, "2.1.319", "2.1.328"))
     assert _work(data, opener=Opener("9.9.9")) == []
 
