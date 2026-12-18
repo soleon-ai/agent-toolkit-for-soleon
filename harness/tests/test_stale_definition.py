@@ -15,7 +15,7 @@ import soleon_agent_tools_mcp as shim  # noqa: E402
 
 def _agent_file(agents_dir, slug, tools_path):
     """The frontmatter shape materialize writes: the args list is JSON, so Windows paths are escaped."""
-    args = json.dumps(["/plugin/bin/soleon_agent_tools_mcp.py", "--slug", slug, "--tools", str(tools_path),
+    args = json.dumps(["/plugin/scripts/soleon_agent_tools_mcp.py", "--slug", slug, "--tools", str(tools_path),
                        "--server-url", "https://mcp.example/mcp"])
     (agents_dir / (slug + ".md")).write_text(
         "---\nname: {}\nmcpServers:\n  soleon-agent-tools:\n    type: stdio\n    args: {}\n---\n# Agent\n".format(

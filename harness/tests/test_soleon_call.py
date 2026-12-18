@@ -1,4 +1,4 @@
-"""bin/soleon_call.py — call one Soleon MCP tool from a terminal (2026-11-20).
+"""scripts/soleon_call.py — call one Soleon MCP tool from a terminal (2026-11-20).
 
 The fake client stands in at the client boundary (`list_tools` reads
 `_resolve_token` + `_post`, a call reads `call_tool`), so no test reaches the

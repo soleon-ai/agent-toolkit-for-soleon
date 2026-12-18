@@ -1,4 +1,4 @@
-"""bin/soleon_freshness.py + its two hooks — say, once per change, when a session
+"""scripts/soleon_freshness.py + its two hooks — say, once per change, when a session
 runs something older than what exists (2026-11-20).
 
 No network: GitHub is a fake opener, the tool list a fake reader, the live
@@ -282,10 +282,10 @@ def test_session_start_starts_the_worker(tmp_path):
 def _gate(tmp_path: Path, data: Path):
     plugin = tmp_path / "gate-plugin"
     marker = tmp_path / "started"
-    (plugin / "bin").mkdir(parents=True, exist_ok=True)
-    (plugin / "bin" / "soleon_freshness.py").write_text(
+    (plugin / "scripts").mkdir(parents=True, exist_ok=True)
+    (plugin / "scripts" / "soleon_freshness.py").write_text(
         "import pathlib\npathlib.Path({!r}).write_text('1')\n".format(str(marker)), encoding="utf-8")
-    (plugin / "bin" / "soleon_newest.py").write_text((BIN / "soleon_newest.py").read_text(encoding="utf-8"),
+    (plugin / "scripts" / "soleon_newest.py").write_text((BIN / "soleon_newest.py").read_text(encoding="utf-8"),
                                                      encoding="utf-8")
     if marker.exists():
         marker.unlink()

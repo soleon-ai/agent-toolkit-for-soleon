@@ -1,4 +1,4 @@
-"""bin/soleon_parallel.py and its use by the two stdio servers: a step's calls run together, as on Soleon
+"""scripts/soleon_parallel.py and its use by the two stdio servers: a step's calls run together, as on Soleon
 (agent-infra loop.py bounded_gather + _in_file_order), at most the agent's fan-out at once; a file call waits for an
 earlier write of its path; Claude Code is told it may send them together (readOnlyHint), except an approval-gated
 tool; and what the calls share (the trackers, the long-result pages, the token) stays consistent."""

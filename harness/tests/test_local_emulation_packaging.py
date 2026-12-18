@@ -1,8 +1,8 @@
 """Local agent emulation ships whole, and works from the plugin alone.
 
-`pull-agent`, `run-local-eval`, the `bin/` scripts and `hooks/hooks.json` only
+`pull-agent`, `run-local-eval`, the `scripts/` scripts and `hooks/hooks.json` only
 work together: the skill writes a subagent whose stdio servers are
-`${CLAUDE_PLUGIN_ROOT}/bin/*.py`, the hooks call those same scripts, and the
+`${CLAUDE_PLUGIN_ROOT}/scripts/*.py`, the hooks call those same scripts, and the
 refresh hook calls back into the skill's `pull_agent.py`. A plugin missing one
 of them installs cleanly and then fails at the first pull or save.
 
@@ -44,7 +44,7 @@ def test_every_hook_command_resolves_inside_the_plugin():
 def test_plugin_alone_materializes_a_pulled_agent(tmp_path):
     """Copy the plugin by itself, resolve the plugin root the way Claude Code
     does (CLAUDE_PLUGIN_ROOT, no --plugin-root), and check the subagent and the
-    permission rules point at THIS copy — its own bin/ servers and its own
+    permission rules point at THIS copy — its own scripts/ servers and its own
     `mcp__plugin_soleon_soleon__*` rule."""
     plugin = tmp_path / "plugin"
     shutil.copytree(PLUGIN, plugin, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
@@ -69,7 +69,7 @@ def test_plugin_alone_materializes_a_pulled_agent(tmp_path):
 
     subagent = (home / ".claude" / "agents" / f"{SLUG}.md").read_text(encoding="utf-8")
     for server in ("soleon_workspace_mcp.py", "soleon_agent_tools_mcp.py"):
-        assert str(plugin.resolve() / "bin" / server) in subagent, f"subagent does not run {server} from the copied plugin"
+        assert str(plugin.resolve() / "scripts" / server) in subagent, f"subagent does not run {server} from the copied plugin"
 
     settings = json.loads((project / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
     assert "mcp__plugin_soleon_soleon__*" in settings["permissions"]["allow"]

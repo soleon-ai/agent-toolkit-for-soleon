@@ -1,4 +1,4 @@
-"""bin/soleon_kb_refresh.py — a knowledge base refreshed locally every day (2026-11-20).
+"""scripts/soleon_kb_refresh.py — a knowledge base refreshed locally every day (2026-11-20).
 
 No real Claude Code, schtasks or network: the runner is a fake that records
 the command and writes what a headless run would print."""

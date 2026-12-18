@@ -8,6 +8,15 @@
       "name": "soleon",
       "source": "./plugins/soleon",
       "description": "Connects Claude Code to Soleon: read, build, test, deploy and release agents. Consents to the whole Soleon surface; the server shows and allows only what your Soleon permissions permit. Includes create-agent, deploy-agent (identity markdown → Allium spec → validated agent), pull-agent (a Soleon agent as a local subagent whose every save lands on your draft), run-local-eval, pull-knowledge-base (a knowledge base's text sources as local files), write-evals and write-skill-scripts."
+    },
+    {
+      "name": "soleon-chat",
+      "source": "./plugins/soleon-chat",
+      "displayName": "Soleon",
+      "description": "Soleon in Claude (Chat and Cowork): read, check, change and release your Soleon agents from a chat, on the Soleon production system. For Claude Code, install `soleon`."
     }
-  ]
+  ],
+  "metadata": {
+    "description": "Soleon's plugins: `soleon` for Claude Code, `soleon-chat` for claude.ai (Chat and Cowork)."
+  }
 }

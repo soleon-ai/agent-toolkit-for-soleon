@@ -34,12 +34,12 @@ def _started(tmp_path: Path, command: str, payload: dict, project: Path) -> bool
     """Run `command` as Claude Code would; True when it started the script."""
     plugin = tmp_path / "plugin"
     marker = tmp_path / "started"
-    (plugin / "bin").mkdir(parents=True, exist_ok=True)
+    (plugin / "scripts").mkdir(parents=True, exist_ok=True)
     stub = "import sys, pathlib; sys.stdin.read(); pathlib.Path({!r}).write_text('1')\n".format(str(marker))
     for name in ("soleon_message_budget.py", "soleon_pull_refresh.py", "soleon_draft_sync.py"):
-        (plugin / "bin" / name).write_text(stub, encoding="utf-8")
-    # Every hook starts its script through the launcher (bin/soleon_newest.py).
-    (plugin / "bin" / "soleon_newest.py").write_text((BIN / "soleon_newest.py").read_text(encoding="utf-8"),
+        (plugin / "scripts" / name).write_text(stub, encoding="utf-8")
+    # Every hook starts its script through the launcher (scripts/soleon_newest.py).
+    (plugin / "scripts" / "soleon_newest.py").write_text((BIN / "soleon_newest.py").read_text(encoding="utf-8"),
                                                      encoding="utf-8")
     if marker.exists():
         marker.unlink()

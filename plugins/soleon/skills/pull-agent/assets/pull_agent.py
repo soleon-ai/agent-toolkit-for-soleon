@@ -46,7 +46,7 @@ def _plugin_root(explicit: Optional[str]) -> Path:
 
 
 def _import_document_module(plugin_root: Path):
-    sys.path.insert(0, str(plugin_root / "bin"))
+    sys.path.insert(0, str(plugin_root / "scripts"))
     import soleon_agent_document as doc  # noqa: E402
     return doc
 
@@ -343,7 +343,7 @@ def delegates_manifest(helpers: List[Dict[str, Any]], workflows: List[Dict[str, 
     members_by_id = {h["id"]: h for h in helpers}
     offered_h, offered_w = offered_delegates(helpers, workflows)
     offered_ids = {d["id"] for d in offered_h + offered_w}
-    import soleon_platform_offer as offer  # bin/ is on sys.path (_import_document_module)
+    import soleon_platform_offer as offer  # scripts/ is on sys.path (_import_document_module)
     names = model_names if model_names is not None else offer.delegate_model_names(helpers, workflows)
     out: Dict[str, Any] = {}
     for h in helpers:
@@ -460,9 +460,9 @@ def subagent_frontmatter(name: str, description: str, model: str, effort: Option
     instead would hand the agent the whole parent pool, admin tools included.
     """
     # Both servers start through the launcher, so a running session runs the newest installed version.
-    newest = str(plugin_root / "bin" / "soleon_newest.py")
-    ws_py = str(plugin_root / "bin" / "soleon_workspace_mcp.py")
-    tools_py = str(plugin_root / "bin" / "soleon_agent_tools_mcp.py")
+    newest = str(plugin_root / "scripts" / "soleon_newest.py")
+    ws_py = str(plugin_root / "scripts" / "soleon_workspace_mcp.py")
+    tools_py = str(plugin_root / "scripts" / "soleon_agent_tools_mcp.py")
     ws_dir = str(agent_dir.resolve() / "workspace")
     tools_json = str(agent_dir.resolve() / "tools.json")
     lines = [
@@ -797,7 +797,7 @@ def materialize(args: argparse.Namespace) -> int:
 
     ws_dir = agent_dir / "workspace"
     ws_files = 0
-    # --keep-workspace: a REFRESH (bin/soleon_pull_refresh.py) re-materializes
+    # --keep-workspace: a REFRESH (scripts/soleon_pull_refresh.py) re-materializes
     # the agent definition over an existing pull; the workspace is session
     # data the person may have edited, so the old snapshot is not re-extracted.
     if (pull_dir / "workspace.zip").is_file() and not getattr(args, "keep_workspace", False):
@@ -812,7 +812,7 @@ def materialize(args: argparse.Namespace) -> int:
     workflows = [w for w in (sub_block.get("workflows") or []) if isinstance(w, dict) and w.get("id") and w.get("enabled", True)]
     members_by_id = {h["id"]: h for h in helpers}
     # The names the platform's model calls them by: over EVERY record, enabled or not (delegation.model_names).
-    import soleon_platform_offer as offer  # bin/ is on sys.path (_import_document_module)
+    import soleon_platform_offer as offer  # scripts/ is on sys.path (_import_document_module)
     model_names = offer.delegate_model_names(
         [s for s in (sub_block.get("subagents") or []) if isinstance(s, dict)],
         [w for w in (sub_block.get("workflows") or []) if isinstance(w, dict)])
@@ -1004,7 +1004,7 @@ def materialize(args: argparse.Namespace) -> int:
         "platformHelpers": {t["name"]: t["localWorkerError"] for t in tools
                             if t.get("subagentPair") and t.get("localWorkerError")},
         "workspaceTools": sorted(t["name"] for t in tools if t.get("kind") == "workspace"),
-        # Enforced here, as on Soleon (bin/soleon_message_budget.py): the
+        # Enforced here, as on Soleon (scripts/soleon_message_budget.py): the
         # agent and its local helpers share it; 0 = switched off.
         "messageBudget": message_budget_of(config),
         "notEmulated": not_emulated(config, document),
@@ -1167,7 +1167,7 @@ def not_emulated(config: Dict[str, Any], document: Dict[str, Any]) -> Dict[str, 
 # other subcommands
 # ---------------------------------------------------------------------------
 
-#: soleon_platform_offer.CHANNEL_TYPES (argparse needs them before bin/ is on sys.path).
+#: soleon_platform_offer.CHANNEL_TYPES (argparse needs them before scripts/ is on sys.path).
 _CHANNEL_CHOICES = ("slack", "talkjs", "soleon", "lemlist", "api")
 
 

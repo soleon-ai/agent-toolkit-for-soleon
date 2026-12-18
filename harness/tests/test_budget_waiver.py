@@ -27,9 +27,9 @@ JOB = "ext_" + "2" * 32 + "_"
 KB = "2ebb3c747a88"
 #: before the fixture moves it
 REFRESH_STATE_DIR = kr.STATE_DIR
-PREP = ('python "C:/p/bin/soleon_newest.py" "C:/p/bin/soleon_kb_local_ingest.py" prepare-extractor '
+PREP = ('python "C:/p/scripts/soleon_newest.py" "C:/p/scripts/soleon_kb_local_ingest.py" prepare-extractor '
         '--kb {} --call {} --job {} --waive-budget'.format(KB, CALL, JOB))
-INSTALL = 'python "C:/p/bin/soleon_kb_refresh.py" install --kb {} --source s1 --project C:/x --waive-budget'.format(KB)
+INSTALL = 'python "C:/p/scripts/soleon_kb_refresh.py" install --kb {} --source s1 --project C:/x --waive-budget'.format(KB)
 
 
 @pytest.fixture(autouse=True)

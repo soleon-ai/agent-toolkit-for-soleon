@@ -1,9 +1,9 @@
 """A LOCAL knowledge-base build (2026-11-17): Soleon runs the ingestion and
 hands every model call that decides a source's pages to this machine.
 
-Covers bin/soleon_kb_local_ingest.py (poll, answer, report; pointing the pulled
+Covers scripts/soleon_kb_local_ingest.py (poll, answer, report; pointing the pulled
 kb-extractor at an extraction job), the several-tool answers the distill's
-lookup loop needs (bin/soleon_local_model.py), and the extraction-job file the
+lookup loop needs (scripts/soleon_local_model.py), and the extraction-job file the
 agent-tools server and the turn hook read."""
 from __future__ import annotations
 

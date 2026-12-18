@@ -1,4 +1,4 @@
-"""bin/soleon_progress.py — progress messages and delivered files for a pulled
+"""scripts/soleon_progress.py — progress messages and delivered files for a pulled
 agent that runs locally.
 
 On Soleon an agent with Progress messages on sends the person kept messages

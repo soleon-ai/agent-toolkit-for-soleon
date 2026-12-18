@@ -69,39 +69,39 @@ FORBIDDEN_REFS = ("harness/", "samples/", "preflight/", "runs.jsonl", "transcrip
 STDLIB_OK = {
     "__future__", "annotations", "argparse", "ast", "json", "os", "platform",
     "re", "shutil", "subprocess", "sys", "pathlib", "datetime", "typing",
-    # added with the local-emulation tooling (bin/*.py + skills/pull-agent)
+    # added with the local-emulation tooling (scripts/*.py + skills/pull-agent)
     "urllib", "http", "zipfile", "hashlib", "time", "threading", "io", "socket",
     "select", "stat", "tempfile", "uuid", "base64", "mimetypes", "fnmatch",
     "dataclasses", "functools", "textwrap", "difflib",
-    # the local message budget (bin/soleon_message_budget.py)
+    # the local message budget (scripts/soleon_message_budget.py)
     "contextlib", "fcntl", "msvcrt", "shlex",
-    # the slow-call stack dump in bin/soleon_agent_tools_mcp.py
+    # the slow-call stack dump in scripts/soleon_agent_tools_mcp.py
     "faulthandler",
-    # the "Sent at:" line in the agent's own time zone (bin/soleon_turn_hooks.py; stdlib since 3.9)
+    # the "Sent at:" line in the agent's own time zone (scripts/soleon_turn_hooks.py; stdlib since 3.9)
     "zoneinfo",
-    # bin/soleon_activity.py writes a local run's live activity feed in order,
+    # scripts/soleon_activity.py writes a local run's live activity feed in order,
     # and strips format characters from a detail
     "queue", "unicodedata",
-    # bin/soleon_kb_local_ingest.py answers model calls as they finish
+    # scripts/soleon_kb_local_ingest.py answers model calls as they finish
     "concurrent",
     # write-skill-scripts: the local runner, the script template and its example fakes
     "asyncio", "importlib", "csv",
-    # the macOS Keychain read in bin/soleon_mcp_client.py
+    # the macOS Keychain read in scripts/soleon_mcp_client.py
     "getpass",
     # pull-knowledge-base: ASCII-safe source file names
     "unicodedata",
-    # bin/soleon_newest.py runs the newest installed version's script in-process
+    # scripts/soleon_newest.py runs the newest installed version's script in-process
     "runpy",
 }
 # The plugin's OWN modules that its scripts import from a sibling path (they ship
 # together, so they are not third-party): the deploy-agent engine seam plus every
-# bin/ and skill-asset module the stdio servers, the hooks and pull_agent.py share.
+# scripts/ and skill-asset module the stdio servers, the hooks and pull_agent.py share.
 # DERIVED from what the plugin actually ships — a hand-written list went stale the
-# moment a bin/ server imported a new sibling (`soleon_turn_hooks` importing
+# moment a scripts/ server imported a new sibling (`soleon_turn_hooks` importing
 # `soleon_agent_tools_mcp` is precisely the "sibling plugin module" the assertion
 # below says it allows, and it was reported as a third-party dependency instead).
 def _plugin_local_modules():
-    names = {p.stem for p in (PLUGIN / "bin").glob("*.py")}
+    names = {p.stem for p in (PLUGIN / "scripts").glob("*.py")}
     names |= {p.stem for p in (PLUGIN / "skills").glob("*/assets/*.py")}
     assert names, "no plugin Python found — layout changed?"
     return names | {"engine"}
@@ -112,7 +112,7 @@ PLUGIN_LOCAL_MODULES = _plugin_local_modules()
 
 def _plugin_python_files():
     files = list((PLUGIN / "skills").glob("*/assets/*.py"))
-    files += list((PLUGIN / "bin").glob("*.py"))
+    files += list((PLUGIN / "scripts").glob("*.py"))
     assert files, "no plugin Python found — layout changed?"
     return sorted(files)
 
@@ -135,15 +135,25 @@ def test_no_telemetry_references_in_plugin():
     assert not offenders, f"the plugin references bet telemetry: {offenders}"
 
 
-def test_plugins_dir_holds_only_the_plugin_and_its_vendored_pin():
-    """One plugin, no catalogue: a stray directory next to it would be content that
-    looks shipped but is not (the marketplace installs `plugins/soleon/` only)."""
-    assert sorted(p.name for p in PLUGINS_DIR.iterdir()) == ["scope_pin.json", "soleon"]
+def test_plugins_dir_holds_only_the_plugins_and_the_vendored_pin():
+    """No catalogue: a stray directory next to the plugins would be content that
+    looks shipped but is not. `soleon-chat` is GENERATED from `soleon`
+    (harness/build_claude_ai_plugin.py; test_claude_ai_plugin.py keeps it current)."""
+    assert sorted(p.name for p in PLUGINS_DIR.iterdir()) == ["scope_pin.json", "soleon", "soleon-chat"]
+
+
+def test_no_shipped_plugin_has_a_top_level_bin_dir():
+    """claude.ai refuses a whole plugin that has a top-level bin/ (claude.com/docs/plugins/platform-support,
+    "Can't be installed" in Chat and Cowork; 2026-12-04 the marketplace failed to add for this reason).
+    The scripts live in scripts/."""
+    for plugin in PLUGINS_DIR.iterdir():
+        if plugin.is_dir():
+            assert not (plugin / "bin").exists(), f"{plugin.name}/bin/ makes claude.ai refuse the plugin"
 
 
 @pytest.mark.parametrize("path", _plugin_python_files(), ids=lambda p: str(p.relative_to(PLUGIN)))
 def test_plugin_python_is_stdlib_only(path):
-    """Every shipped .py (deploy-agent + pull-agent assets, bin/ servers and hook)
+    """Every shipped .py (deploy-agent + pull-agent assets, scripts/ servers and hook)
     imports only the standard library or a sibling plugin module."""
     tree = ast.parse(path.read_text(encoding="utf-8"))
     for node in ast.walk(tree):
@@ -223,10 +233,12 @@ def test_root_marketplace_lists_the_plugin():
     declare the SAME marketplace name as this one.
     """
     market = json.loads((BET_ROOT / ".claude-plugin/marketplace.json").read_text())
-    (entry,) = market["plugins"]
-    assert entry["name"] == PLUGIN.name
-    assert (BET_ROOT / entry["source"]).resolve() == PLUGIN.resolve()
-    assert entry["description"].strip(), "the marketplace entry needs a description"
+    entries = {e["name"]: e for e in market["plugins"]}
+    assert sorted(entries) == ["soleon", "soleon-chat"]
+    for name, entry in entries.items():
+        assert (BET_ROOT / entry["source"]).resolve() == (PLUGINS_DIR / name).resolve()
+        assert entry["description"].strip(), "the marketplace entry needs a description"
+    entry = entries[PLUGIN.name]
     assert not list(PLUGINS_DIR.glob("*/.claude-plugin/marketplace.json")), (
         "the nested marketplace manifest must stay deleted — one marketplace, one name"
     )

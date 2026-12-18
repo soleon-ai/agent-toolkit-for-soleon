@@ -1,4 +1,4 @@
-"""bin/soleon_agent_tools_mcp.py + bin/soleon_mcp_client.py against a FAKE Soleon
+"""scripts/soleon_agent_tools_mcp.py + scripts/soleon_mcp_client.py against a FAKE Soleon
 MCP on localhost (http.server in a thread).
 
 Covers: tools/list publishes only external tools under their own names/schemas

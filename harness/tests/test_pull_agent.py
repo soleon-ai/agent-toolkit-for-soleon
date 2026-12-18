@@ -110,8 +110,8 @@ def test_subagent_frontmatter_and_body(pulled):
     ws_args = re.search(r"soleon-workspace:\n\s+type: stdio\n\s+command: \S.*\n\s+args: (\[.*?\])\n", fm)
     assert ws_args, fm
     ws = json.loads(ws_args.group(1))
-    assert ws[0] == str(PLUGIN / "bin" / "soleon_newest.py")  # the newest installed version runs
-    assert ws[1] == str(PLUGIN / "bin" / "soleon_workspace_mcp.py")
+    assert ws[0] == str(PLUGIN / "scripts" / "soleon_newest.py")  # the newest installed version runs
+    assert ws[1] == str(PLUGIN / "scripts" / "soleon_workspace_mcp.py")
     assert ws[2] == str(agent_dir.resolve() / "workspace")
     # Claude Code's project data folder is a READ-ONLY root, so the agent can
     # read the overflow copy of a large tool result (…/tool-results/*.txt)
@@ -124,7 +124,7 @@ def test_subagent_frontmatter_and_body(pulled):
     tools_args = re.search(r"soleon-agent-tools:\n\s+type: stdio\n\s+command: \S.*\n\s+args: (\[.*?\])(?:\n|$)", fm)
     assert tools_args, fm
     ta = json.loads(tools_args.group(1))
-    assert ta == [str(PLUGIN / "bin" / "soleon_newest.py"), str(PLUGIN / "bin" / "soleon_agent_tools_mcp.py"), "--slug", SLUG,
+    assert ta == [str(PLUGIN / "scripts" / "soleon_newest.py"), str(PLUGIN / "scripts" / "soleon_agent_tools_mcp.py"), "--slug", SLUG,
                   "--tools", str(agent_dir.resolve() / "tools.json"), "--server-url", SERVER_URL]
     body = text[len(fm) + 8:]
     # The platform prompt is the body's start, byte for byte: its container paths stay, because the
@@ -567,7 +567,7 @@ def test_a_switched_off_budget_pulls_with_its_off_switch():
     """2026-09-23: the draft held `dailyTokenBudgetEnabled: false`, the pull
     dropped the flag, and a bare 500,000 in config.json reads as ON — so a
     diagnosis blamed a budget that was Unlimited. Both directions carry it."""
-    sys.path.insert(0, str(PLUGIN / "bin"))
+    sys.path.insert(0, str(PLUGIN / "scripts"))
     import soleon_agent_document as doc
     flat = {"tokenBudget": 500000, "tokenBudgetEnabled": True,
             "dailyTokenBudget": 500000, "dailyTokenBudgetEnabled": False,
@@ -581,7 +581,7 @@ def test_a_switched_off_budget_pulls_with_its_off_switch():
 
 
 def test_a_local_edit_to_a_budget_switch_syncs_to_the_draft():
-    sys.path.insert(0, str(PLUGIN / "bin"))
+    sys.path.insert(0, str(PLUGIN / "scripts"))
     import soleon_agent_document as doc
     changes = doc.config_to_flat_changes({"loop": {"dailyTokenBudget": 200000,
                                                     "dailyTokenBudgetEnabled": True}})
