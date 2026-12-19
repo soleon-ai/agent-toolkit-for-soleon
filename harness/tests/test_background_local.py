@@ -78,9 +78,8 @@ def test_a_helper_answers_at_once_and_its_result_rides_on_the_next_tool_call(tmp
     out = server.call("subagent_research", {"task": "find sources"})
     # The platform loop's own words (maverick/agent/background.py started_text).
     assert _text(out) == ("Started in the background as bg_1. Carry on with other work. Its result will arrive by "
-                          "itself as a subagent_research call with background_id \"bg_1\" after it finishes. Call "
-                          "wait_for_background only when you have nothing else to do, or stop_background if you no "
-                          "longer need it.")
+                          "itself after it finishes, as a wait_for_background call for \"bg_1\". Call wait_for_background "
+                          "only when you have nothing else to do, or stop_background if you no longer need it.")
     assert _until(lambda: len(started) == 1)
     # The agent keeps working: another call answers while the helper runs.
     busy = server.call(bgm.WAIT_TOOL, {"timeout_s": 0.05})
@@ -88,9 +87,9 @@ def test_a_helper_answers_at_once_and_its_result_rides_on_the_next_tool_call(tmp
     gate.set()
     assert _until(lambda: bg._calls["bg_1"].done)
     after = server.call(bgm.WAIT_TOOL, {})
-    assert _text(after).startswith("Finished: bg_1. Each result follows as a call of its tool.")
+    assert _text(after).startswith("Finished: bg_1. Each result follows as a wait_for_background call for its id.")
     # The result is labelled as the call the platform would have added to the step.
-    assert '[subagent_research(background_id="bg_1") — the result of background call bg_1:]' in _text(after)
+    assert '[wait_for_background(ids=["bg_1"]) — the result of background call bg_1:]' in _text(after)
     assert "3 checked sources" in _text(after)
     bg.close()
 
@@ -126,7 +125,7 @@ def test_interrupt_gives_a_helper_its_grace_then_reports_it_had_nothing(tmp_path
     assert started[0].killed
     # What it had follows at once, on this very answer (the step's delivery).
     assert _text(out).startswith(
-        "bg_1 (subagent_research) is stopped. What it had so far follows as a call of its tool.")
+        "bg_1 (subagent_research) is stopped. What it had so far follows as a wait_for_background call for bg_1.")
     assert "[subagent_research was stopped and had nothing to report]" in _text(out)
     bg.close()
 
@@ -147,18 +146,24 @@ def test_the_background_tools_carry_the_platforms_definitions():
     by = {t["name"]: t for t in bgm.TOOLS}
     assert by[bgm.WAIT_TOOL]["description"].endswith(
         "It waits at most 5 minutes, and returns early if the person sends a new message. Each finished "
-        "call's result then arrives as a call of its own tool with a background_id.")
+        "call's result then arrives by itself as a wait_for_background call for that one id.")
     assert "(it gets 30 seconds); any other tool is simply ended." in by[bgm.STOP_TOOL]["description"]
     assert "the result arrives by itself after it finishes" in by[bgm.RUN_TOOL]["description"]
     assert by[bgm.RUN_TOOL]["inputSchema"]["properties"]["tool"]["description"] == \
         "The tool's name, exactly as you would call it."
 
 
-def test_a_call_copying_the_delivery_shape_gets_the_platforms_answer(tmp_path):
-    server, bg, _, _ = _server(tmp_path)
-    out = server.call("subagent_research", {"background_id": "bg_1"})
-    assert out.get("isError") and _text(out) == (
-        "Error: a background call's result arrives by itself. To wait for bg_1, call wait_for_background.")
+def test_a_copy_of_the_delivered_entry_is_an_ordinary_wait(tmp_path):
+    """The platform shows a finished call as a wait for its id, so a copy of that entry is a wait the agent
+    may make, never an error (maverick/agent/background.py delivery_call)."""
+    server, bg, gate, _ = _server(tmp_path)
+    server.call("subagent_research", {"task": "x"})
+    gate.set()
+    assert _until(lambda: bg._calls["bg_1"].done)
+    first = server.call(bgm.WAIT_TOOL, {"ids": ["bg_1"]})
+    assert "3 checked sources" in _text(first)
+    copy = server.call(bgm.WAIT_TOOL, {"ids": ["bg_1"]})
+    assert not copy.get("isError") and _text(copy) == "Finished; the results were already given to you."
     bg.close()
 
 
