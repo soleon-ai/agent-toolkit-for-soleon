@@ -1656,10 +1656,6 @@ class AgentToolsServer:
         if mine and name == soleon_background.STOP_TOOL:
             text = bg.stop(str(args.get("id") or ""), str(args.get("mode") or ""))
             return _text_result(text, text.startswith("Error"))
-        if set(args) == {"background_id"}:
-            # The model copied the shape a delivered result arrives in (the platform loop's own answer).
-            return _text_result("Error: a background call's result arrives by itself. To wait for {}, call "
-                                "{}.".format(args["background_id"], soleon_background.WAIT_TOOL), True)
         if mine and name == soleon_background.RUN_TOOL:
             inner, inner_args = args.get("tool"), args.get("arguments")
             # Claude Code names this server's tools `mcp__soleon-agent-tools__<name>`, and the routing section

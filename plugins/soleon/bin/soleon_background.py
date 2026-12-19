@@ -21,9 +21,9 @@ server to cancel them (``.background-cancel``). Nothing outlives the server
 either: when it exits, every call still running is cancelled.
 
 Two things the transport cannot carry. On the platform a finished call's
-result arrives as a call of its own tool with ``background_id``; a tool server
-cannot add a call to the model's step, so the result is attached to the
-agent's next tool result, under a line naming that call. And "interrupt" asks
+result arrives as a ``wait_for_background`` call for its id, added to the
+model's step; a tool server cannot add a call to the step, so the result is
+attached to the agent's next tool result, under a line naming that call. And "interrupt" asks
 a platform helper to wrap up and report what it has; a headless Claude Code
 run cannot be asked that, so it gets the same 30 seconds to finish on its own
 and is then ended, reporting what the platform reports for a helper that had
@@ -195,9 +195,9 @@ class BackgroundCalls:
             running = sum(1 for c in self._calls.values() if not c.done)
         waiting = running > self._limit
         return ("Started in the background as {id}.{wait} Carry on with other work. Its result will arrive by "
-                "itself as a {name} call with background_id \"{id}\" after it finishes. Call {w} only when you have "
-                "nothing else to do, or {s} if you no longer need it.").format(
-            id=call.id, name=call.name, w=WAIT_TOOL, s=STOP_TOOL,
+                "itself after it finishes, as a {w} call for \"{id}\". Call {w} only when you have nothing else to "
+                "do, or {s} if you no longer need it.").format(
+            id=call.id, w=WAIT_TOOL, s=STOP_TOOL,
             wait=" {} calls are already running, so it starts when one of them finishes.".format(self._limit)
             if waiting else "")
 
@@ -222,13 +222,13 @@ class BackgroundCalls:
     @staticmethod
     def delivery(calls: List[Call]) -> List[Dict[str, Any]]:
         """Content parts that carry finished calls' results on a tool result. On
-        the platform each arrives as a call of its own tool with
-        ``{"background_id": id}``; the line before each result names that call."""
+        the platform each arrives as a ``wait_for_background`` call with
+        ``{"ids": [id]}``; the line before each result names that call."""
         parts: List[Dict[str, Any]] = []
         for c in calls:
             result = c.result or {"content": [{"type": "text", "text": "(no result)"}]}
-            parts.append({"type": "text", "text": "\n\n[{}(background_id=\"{}\") — the result of background call {}:]".format(
-                c.name, c.id, c.id)})
+            parts.append({"type": "text", "text": "\n\n[{}(ids=[\"{}\"]) — the result of background call {}:]".format(
+                WAIT_TOOL, c.id, c.id)})
             parts.extend(result.get("content") or [{"type": "text", "text": "(empty)"}])
         return parts
 
@@ -258,7 +258,8 @@ class BackgroundCalls:
                         _duration(limit), self.describe(running), STOP_TOOL)
                 self._cond.wait(timeout=min(WAIT_POLL_S, left))
             done = [c for c in (watched or self._calls.values()) if c.done and not c.delivered]
-        return ("Finished: {}. Each result follows as a call of its tool.".format(", ".join(c.id for c in done))
+        return ("Finished: {}. Each result follows as a {} call for its id.".format(
+                    ", ".join(c.id for c in done), WAIT_TOOL)
                 if done else "Finished; the results were already given to you.")
 
     def stop(self, call_id: str, mode: str) -> str:
@@ -302,7 +303,8 @@ class BackgroundCalls:
                     self._cond.notify_all()
             with self._cond:
                 self._cond.wait_for(lambda: call.done, timeout=10)
-        return "{} ({}) is stopped. What it had so far follows as a call of its tool.".format(call_id, call.name)
+        return "{} ({}) is stopped. What it had so far follows as a {} call for {}.".format(
+            call_id, call.name, WAIT_TOOL, call_id)
 
     def _end(self, call: Call) -> None:
         for proc in list(call.procs):
@@ -383,8 +385,8 @@ TOOLS = [
         "Wait for background calls to finish. Use it only when you have no other work to do. "
         "With no ids, it returns as soon as any background call finishes; with ids, when all of "
         "them have finished. It waits at most 5 minutes, and returns early if the "
-        "person sends a new message. Each finished call's result then arrives as a call of its own "
-        "tool with a background_id."),
+        "person sends a new message. Each finished call's result then arrives by itself as a "
+        "wait_for_background call for that one id."),
      "inputSchema": {"type": "object", "properties": {
          "ids": {"type": "array", "items": {"type": "string"},
                  "description": "The background ids to wait for, e.g. [\"bg_1\"]. Leave out to wait for the next one."},
