@@ -16,7 +16,7 @@ to ask about first.
     validate     --brief brief.json [--agents list_agents.json]
                  → {valid, errors, warnings}; exit 1 when invalid
     plan         --brief brief.json [--agents list_agents.json]
-                 [--server-url https://mcp-dev.soleon.ai/mcp]
+                 [--server-url https://oppizi.mcp-dev.soleon.ai/mcp]
                  → {calls, deploy, handoff, summary, links}; exit 1 when invalid
 
 `list_agents.json` is the raw answer of the MCP tool `list_agents(app_env="dev")`.
@@ -429,9 +429,12 @@ def display_of(entry: Dict[str, Any]) -> str:
 #: deployment, and each is a pure function of the env name: `mcp[-{env}].{base}`
 #: and the site's, `app[-{env}].{base}` (the platform's `shared_keys.mcp_host` and
 #: `shared_keys.site_host`: prod drops the suffix, every other env carries it).
+#: An organization with its own sign-in has both under its own label
+#: (`{org}.mcp[-{env}].{base}` and `{org}.app[-{env}].{base}`), and the link keeps it:
+#: the shared address has no site.
 #: So the page the person opens is DERIVED from the server this toolkit is
 #: connected to, never assumed.
-_MCP_HOST_RE = re.compile(r"^mcp(?:-(?P<env>[a-z0-9-]+))?\.(?P<base>[a-z0-9-]+(?:\.[a-z0-9-]+)+)$")
+_MCP_HOST_RE = re.compile(r"^(?P<org>[a-z0-9][a-z0-9-]*\.)?mcp(?:-(?P<env>[a-z0-9-]+))?\.(?P<base>[a-z0-9-]+(?:\.[a-z0-9-]+)+)$")
 
 
 def soleon_links(server_url: Optional[str], slug: str) -> Dict[str, str]:
@@ -448,6 +451,7 @@ def soleon_links(server_url: Optional[str], slug: str) -> Dict[str, str]:
         return {}
     env, base = match.group("env"), match.group("base")
     spa = "app.{}".format(base) if env is None else "app-{}.{}".format(env, base)
+    spa = (match.group("org") or "") + spa
     # `?env=` is the SPA's app-env selector and the shareable form it stamps on
     # every route (`ui/src/state/EnvContext.tsx`). APP_ENV is the partition every
     # call in the plan writes to, so the link opens the agent that was just made.

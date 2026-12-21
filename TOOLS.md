@@ -10,14 +10,14 @@ permissions, so a person with fewer permissions may see fewer tools than this pa
 This page was checked against the lists the dev and production servers returned to a
 platform admin on 2026-12-04. To see your own list, run
 `python3 plugins/soleon/scripts/soleon_call.py --list` (add
-`--server-url https://mcp.soleon.ai/mcp` for the production system).
+`--server-url https://oppizi.mcp.soleon.ai/mcp` for the production system).
 
 **Authentication:** every tool requires a Soleon Cognito bearer token, verified by the
 server. Access follows platform roles (platform admins see everything; members see the
 agents they hold a role on). Many reads are platform-admin only.
 
-**Dev and production systems differ:** the production server (`https://mcp.soleon.ai/mcp`)
-lists 281 tools. The dev server (`https://mcp-dev.soleon.ai/mcp`) leaves out the ones
+**Dev and production systems differ:** the production server (`https://oppizi.mcp.soleon.ai/mcp`)
+lists 281 tools. The dev server (`https://oppizi.mcp-dev.soleon.ai/mcp`) leaves out the ones
 marked *production server only* below. Every other tool, and every tool description,
 is the same on both.
 

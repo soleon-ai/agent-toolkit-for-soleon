@@ -574,17 +574,17 @@ def test_the_plan_carries_a_link_to_the_new_agent_on_the_agents_page():
     """Everything the person still has to do — connect an account, watch a run,
     change anything — happens on the Agents page, so finishing without the URL
     made them go and find it."""
-    links = ca.plan(_brief(), "https://mcp-dev.soleon.ai/mcp")["links"]
-    assert links["agent"] == "https://app-dev.soleon.ai/agents/investor-inbox/edit?env=dev"
-    assert links["agents"] == "https://app-dev.soleon.ai/agents?env=dev"
+    links = ca.plan(_brief(), "https://oppizi.mcp-dev.soleon.ai/mcp")["links"]
+    assert links["agent"] == "https://oppizi.app-dev.soleon.ai/agents/investor-inbox/edit?env=dev"
+    assert links["agents"] == "https://oppizi.app-dev.soleon.ai/agents?env=dev"
 
 
 def test_the_link_follows_the_server_the_toolkit_is_talking_to():
     """The SPA host and the MCP host are the same env under two names. A toolkit
     pointed at prod handing out a dev link would send the person to another
     deployment entirely."""
-    prod = ca.soleon_links("https://mcp.soleon.ai/mcp", "investor-inbox")
-    assert prod["agent"].startswith("https://app.soleon.ai/agents/investor-inbox/edit")
+    prod = ca.soleon_links("https://oppizi.mcp.soleon.ai/mcp", "investor-inbox")
+    assert prod["agent"].startswith("https://oppizi.app.soleon.ai/agents/investor-inbox/edit")
     branch = ca.soleon_links("https://mcp-ahp-889.soleon.ai/mcp", "x")
     assert branch["agents"].startswith("https://app-ahp-889.soleon.ai/agents")
     # The base domain is a parameter of the platform's own rule (client installs
