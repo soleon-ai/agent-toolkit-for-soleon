@@ -50,25 +50,25 @@ def _assert_is_the_plugin_for(target: Path, name: str):
 
 def test_the_prod_copy_is_the_plugin_renamed_and_pointed_at_prod(tmp_path):
     target = dev_live.build_prod_copy(tmp_path)
-    assert target == tmp_path / "plugins" / "soleon-prod"
-    _assert_is_the_plugin_for(target, "soleon-prod")
+    assert target == tmp_path / "plugins" / "soleon-oppizi-prod"
+    _assert_is_the_plugin_for(target, "soleon-oppizi-prod")
 
     manifest = json.loads((target / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
     source = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text(encoding="utf-8"))
-    assert manifest["name"] == "soleon-prod"
+    assert manifest["name"] == "soleon-oppizi-prod"
     assert manifest["version"] == source["version"]
-    assert manifest["userConfig"]["server_url"]["default"] == "https://mcp.soleon.ai/mcp"
+    assert manifest["userConfig"]["server_url"]["default"] == "https://oppizi.mcp.soleon.ai/mcp"
 
     mcp = json.loads((target / ".mcp.json").read_text(encoding="utf-8"))
-    assert {e["url"] for e in mcp["mcpServers"].values()} == {"https://mcp.soleon.ai/mcp"}
+    assert {e["url"] for e in mcp["mcpServers"].values()} == {"https://oppizi.mcp.soleon.ai/mcp"}
     source_mcp = json.loads((PLUGIN / ".mcp.json").read_text(encoding="utf-8"))
     assert [e["oauth"] for e in mcp["mcpServers"].values()] == [
         e["oauth"] for e in source_mcp["mcpServers"].values()]
 
     market = json.loads((tmp_path / ".claude-plugin/marketplace.json").read_text(encoding="utf-8"))
-    assert market["name"] == "soleon-prod"
+    assert market["name"] == "soleon-oppizi-prod"
     # A relative source is what makes Claude Code load the copy in place.
-    assert market["plugins"] == [{"name": "soleon-prod", "source": "./plugins/soleon-prod",
+    assert market["plugins"] == [{"name": "soleon-oppizi-prod", "source": "./plugins/soleon-oppizi-prod",
                                   "description": "Soleon plugin pointed at PROD"}]
 
     skill = "skills/pull-agent/SKILL.md"
@@ -84,7 +84,7 @@ def test_a_rebuild_drops_files_the_plugin_no_longer_has(tmp_path):
     assert not stale.exists()
 
 
-def _installed(tmp_path, install_path, name="soleon-prod", version="1.0.31", extra=None):
+def _installed(tmp_path, install_path, name="soleon-oppizi-prod", version="1.0.31", extra=None):
     installed = tmp_path / "installed_plugins.json"
     plugins = {"{0}@{0}".format(name): [{"scope": "user", "installPath": str(install_path), "version": version,
                                          "installedAt": "2026-11-20T13:38:21.490Z"}]}
@@ -94,21 +94,21 @@ def _installed(tmp_path, install_path, name="soleon-prod", version="1.0.31", ext
 
 
 def test_the_installed_copy_goes_under_its_own_version_and_the_record_follows(tmp_path):
-    """2026-12-12: refilled in place, the cache's soleon-prod/1.0.31 held 1.0.38 and soleon-pluto/1.0.38
+    """2026-12-12: refilled in place, the cache's soleon-oppizi-prod/1.0.31 held 1.0.38 and soleon-pluto/1.0.38
     held 1.0.39. The copy is installed under its real version, the record points there, and the old
     folder goes."""
     built = dev_live.build_prod_copy(tmp_path / "market")
     version = dev_live.plugin_version(built)
     cache = tmp_path / "cache"
-    stale = cache / "soleon-prod" / "soleon-prod" / "1.0.31"
+    stale = cache / "soleon-oppizi-prod" / "soleon-oppizi-prod" / "1.0.31"
     (stale / "hooks").mkdir(parents=True)
     (stale / "hooks" / "hooks.json").write_text("{}", encoding="utf-8")
     installed = _installed(tmp_path, stale)
-    fresh = cache / "soleon-prod" / "soleon-prod" / version
+    fresh = cache / "soleon-oppizi-prod" / "soleon-oppizi-prod" / version
     assert dev_live.refresh_installed_prod(built, installed, cache) == [str(fresh)]
     assert _files(fresh) == _files(built)
     assert not stale.exists()
-    (entry,) = json.loads(installed.read_text(encoding="utf-8"))["plugins"]["soleon-prod@soleon-prod"]
+    (entry,) = json.loads(installed.read_text(encoding="utf-8"))["plugins"]["soleon-oppizi-prod@soleon-oppizi-prod"]
     assert entry["installPath"] == str(fresh) and entry["version"] == version
     assert entry["installedAt"] == "2026-11-20T13:38:21.490Z" and entry["lastUpdated"].endswith("Z")
     # A second refresh of the same version rewrites that folder and keeps the record.
@@ -143,7 +143,7 @@ def test_a_retired_folder_forwards_an_open_sessions_hooks_to_the_new_version(tmp
 def test_an_old_folder_another_record_still_names_is_kept(tmp_path):
     built = dev_live.build_prod_copy(tmp_path / "market")
     cache = tmp_path / "cache"
-    stale = cache / "soleon-prod" / "soleon-prod" / "1.0.31"
+    stale = cache / "soleon-oppizi-prod" / "soleon-oppizi-prod" / "1.0.31"
     stale.mkdir(parents=True)
     other = {"something@else": [{"scope": "user", "installPath": str(stale), "version": "1.0.31"}]}
     dev_live.refresh_installed_prod(built, _installed(tmp_path, stale, extra=other), cache)
@@ -185,7 +185,7 @@ def test_sync_never_moves_a_checkout_it_could_lose_work_in(monkeypatch, state, s
     # Oppizi signs in at its own address, under a name of its own (Dan, 2026-12-17: the old
     # soleon-pluto name kept every running conversation on the shared address).
     ("pluto", "soleon-oppizi-pluto", "https://oppizi.mcp-pluto.soleon.ai/mcp"),
-    ("dev", "soleon-dev", "https://mcp-dev.soleon.ai/mcp"),
+    ("dev", "soleon-oppizi-dev", "https://oppizi.mcp-dev.soleon.ai/mcp"),
 ])
 def test_an_env_copy_is_the_plugin_renamed_and_pointed_at_that_env(tmp_path, env, name, url):
     """Dan, 2026-12-11: a copy for Pluto, so the main plugin stays on dev; and a dev copy, for a machine
@@ -216,7 +216,7 @@ def test_no_env_copy_for_prod_or_a_bad_name(tmp_path, env):
 def test_sync_finds_the_env_copies_built_here_before(tmp_path):
     for env in ("pluto", "sparta", "dev"):
         dev_live.build_env_copy(env, tmp_path / ".claude" / (dev_live.env_copy_name(env) + "-marketplace"))
-    dev_live.build_prod_copy(tmp_path / ".claude" / "soleon-prod-marketplace")
+    dev_live.build_prod_copy(tmp_path / ".claude" / "soleon-oppizi-prod-marketplace")
     (tmp_path / ".claude" / "soleon-empty-marketplace").mkdir()
     assert dev_live.env_copies_on_this_machine(tmp_path) == ["dev", "pluto", "sparta"]
     # Pluto's copy lives in soleon-oppizi-pluto-marketplace and is still found as Pluto's.
@@ -228,18 +228,18 @@ def test_the_installed_env_copy_is_refreshed_and_only_its_own(tmp_path):
     version = dev_live.plugin_version(built)
     cache = tmp_path / "cache"
     pluto = cache / "soleon-pluto" / "soleon-pluto" / "1.0.38"
-    prod = cache / "soleon-prod" / "soleon-prod" / "1.0.38"
+    prod = cache / "soleon-oppizi-prod" / "soleon-oppizi-prod" / "1.0.38"
     for p in (pluto, prod):
         (p / "hooks").mkdir(parents=True)
     installed = tmp_path / "installed_plugins.json"
     installed.write_text(json.dumps({"version": 2, "plugins": {
         "soleon-pluto@soleon-pluto": [{"scope": "user", "installPath": str(pluto)}],
-        "soleon-prod@soleon-prod": [{"scope": "user", "installPath": str(prod)}]}}), encoding="utf-8")
+        "soleon-oppizi-prod@soleon-oppizi-prod": [{"scope": "user", "installPath": str(prod)}]}}), encoding="utf-8")
     fresh = cache / "soleon-pluto" / "soleon-pluto" / version
     assert dev_live.refresh_installed(built, "soleon-pluto", installed, cache) == [str(fresh)]
     assert _files(fresh) == _files(built) and not pluto.exists() and (prod / "hooks").exists()
     record = json.loads(installed.read_text(encoding="utf-8"))["plugins"]
-    assert record["soleon-prod@soleon-prod"] == [{"scope": "user", "installPath": str(prod)}]
+    assert record["soleon-oppizi-prod@soleon-oppizi-prod"] == [{"scope": "user", "installPath": str(prod)}]
 
 
 def test_copies_rebuilds_the_prod_copy_and_every_env_copy(tmp_path, monkeypatch):
@@ -247,8 +247,8 @@ def test_copies_rebuilds_the_prod_copy_and_every_env_copy(tmp_path, monkeypatch)
     monkeypatch.setattr(dev_live, "env_copies_on_this_machine", lambda: ["dev", "pluto"])
     monkeypatch.setattr(dev_live, "env_copy", lambda env: built.append(env) or {"env": env})
     monkeypatch.setattr(dev_live, "refresh_installed_prod", lambda b: [])
-    prod_dir = tmp_path / "soleon-prod-marketplace"
+    prod_dir = tmp_path / "soleon-oppizi-prod-marketplace"
     out = dev_live.copies(prod_dir)
     assert built == ["dev", "pluto"] and "prod_copy" not in out  # no prod marketplace here: none is made
     dev_live.build_prod_copy(prod_dir)
-    assert dev_live.copies(prod_dir)["prod_copy"] == str(prod_dir / "plugins" / "soleon-prod")
+    assert dev_live.copies(prod_dir)["prod_copy"] == str(prod_dir / "plugins" / "soleon-oppizi-prod")

@@ -14,9 +14,9 @@ relative path (`./plugins/soleon`), and Claude Code loads such a plugin IN PLACE
 an edit there takes effect on `/reload-plugins` with no version bump and no
 publish. This script is run from inside that checkout (the repo it lives in).
 
-The prod copy is the same plugin under the name `soleon-prod`, pointed at the
+The prod copy is the same plugin under the name `soleon-oppizi-prod`, pointed at the
 prod server, written as its own one-plugin marketplace (default
-~/.claude/soleon-prod-marketplace). It is generated, never hand-edited: a hand
+~/.claude/soleon-oppizi-prod-marketplace). It is generated, never hand-edited: a hand
 copy of 1.0.9 sat unchanged from 2026-11-02 while the plugin reached 1.0.30.
 An env copy (`soleon-<env>`, ~/.claude/soleon-<env>-marketplace) is built the
 same way for one env's toolkit server, and `sync` rebuilds every one it finds.
@@ -39,9 +39,11 @@ from typing import List, Optional
 REPO = Path(__file__).resolve().parents[1]
 PLUGIN = REPO / "plugins" / "soleon"
 LIVE_BRANCH = "live"
-PROD_URL = "https://mcp.soleon.ai/mcp"
-PROD_NAME = "soleon-prod"
-DEFAULT_PROD_DIR = Path.home() / ".claude" / "soleon-prod-marketplace"
+#: Oppizi's own toolkit address on prod: the shared `mcp.soleon.ai` signs in against
+#: the platform's list, which no longer holds its people (2026-12-21).
+PROD_URL = "https://oppizi.mcp.soleon.ai/mcp"
+PROD_NAME = "soleon-oppizi-prod"
+DEFAULT_PROD_DIR = Path.home() / ".claude" / (PROD_NAME + "-marketplace")
 #: Never copied into the prod copy: bytecode and editor droppings.
 _IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
 
@@ -60,7 +62,7 @@ def plugin_version(plugin: Path = PLUGIN) -> str:
 #: An env copy is named `soleon-{env}` and talks to that env's toolkit server, so
 #: one person can work on dev and their own env side by side without
 #: re-pointing the main plugin for every session (Dan, 2026-12-11: a copy for
-#: Pluto). `prod` has its own copy (`prod-copy`). A `dev` copy (`soleon-dev`)
+#: Pluto). `prod` has its own copy (`prod-copy`). A `dev` copy (`soleon-oppizi-dev`)
 #: exists for a machine that runs the copies with the main plugin switched off.
 _ENV_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,19}[a-z0-9]$")
 _NOT_ENV_COPIES = ("prod",)
@@ -83,8 +85,9 @@ def env_copy_name(env: str) -> str:
 #: The organization whose own toolkit address an env's copy uses. An organization
 #: with its own sign-in list signs in at `{org}.mcp-{env}`; the shared `mcp-{env}`
 #: signs in against the platform's list, which no longer holds its people
-#: (Dan, 2026-12-16: Oppizi on Pluto). An env not named here uses the shared one.
-_ENV_ORGANIZATION = {"pluto": "oppizi"}
+#: (Dan, 2026-12-16: Oppizi on Pluto; dev since 2026-12-21, where the shared
+#: address signs nobody in to the toolkit). An env not named here uses the shared one.
+_ENV_ORGANIZATION = {"dev": "oppizi", "pluto": "oppizi"}
 
 
 def env_url(env: str) -> str:
@@ -100,6 +103,7 @@ def env_copies_on_this_machine(home: Optional[Path] = None) -> List[str]:
     """The envs whose copy was built here before: `sync` rebuilds each one."""
     root = (home or Path.home()) / ".claude"
     by_org_name = {"{}-{}".format(org, env): env for env, org in _ENV_ORGANIZATION.items()}
+    by_org_name[PROD_NAME[len("soleon-"):]] = "prod"  # the prod copy is not an env copy
     found = []
     for d in sorted(root.glob("soleon-*-marketplace")):
         env = d.name[len("soleon-"):-len("-marketplace")]
@@ -111,9 +115,9 @@ def env_copies_on_this_machine(home: Optional[Path] = None) -> List[str]:
 
 
 def build_prod_copy(dest: Path, plugin: Path = PLUGIN) -> Path:
-    """Write `dest` as a one-plugin marketplace holding `soleon-prod`: the plugin
+    """Write `dest` as a one-plugin marketplace holding `soleon-oppizi-prod`: the plugin
     files verbatim, with only its name, description and server pointed at prod."""
-    return build_copy(dest, PROD_NAME, PROD_URL, "PROD copy (app.soleon.ai)", "PROD", plugin)
+    return build_copy(dest, PROD_NAME, PROD_URL, "PROD copy (oppizi.app.soleon.ai)", "PROD", plugin)
 
 
 def build_env_copy(env: str, dest: Optional[Path] = None, plugin: Path = PLUGIN) -> Path:
