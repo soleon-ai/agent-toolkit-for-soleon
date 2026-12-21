@@ -13,7 +13,7 @@ BIN = PLUGIN / "scripts"
 PULL_ASSETS = PLUGIN / "skills" / "pull-agent" / "assets"
 
 SLUG = "demo-agent"
-SERVER_URL = "https://mcp-dev.soleon.ai/mcp"
+SERVER_URL = "https://oppizi.mcp-dev.soleon.ai/mcp"
 
 SOUL = "# Demo\n\nYou are Demo, a careful assistant. Never invent data.\n"
 
@@ -130,7 +130,7 @@ PROMPT = (
 
 #: What list_agent_tools attaches next to its body since 0.4.8: the Traces
 #: view pre-filtered to "Draft Agents" (where local runs are filed).
-TRACES_URL = ("https://app-dev.soleon.ai/observability/traces"
+TRACES_URL = ("https://oppizi.app-dev.soleon.ai/observability/traces"
               "?env=dev&activityType=Draft%20Agents&agent=test-agent&tf=24h")
 
 

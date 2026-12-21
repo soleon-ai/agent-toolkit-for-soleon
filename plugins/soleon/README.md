@@ -15,7 +15,7 @@ skills: 35 skills in all.
 
 > **Claude Code or claude.ai.** This plugin, `soleon`, is for Claude Code. For
 > claude.ai (Chat and Cowork), install `soleon-chat` from the same marketplace
-> instead: it connects to the production system (`https://mcp.soleon.ai/mcp`)
+> instead: it connects to the production system (`https://oppizi.mcp.soleon.ai/mcp`)
 > and carries the 28 skills that only call Soleon's tools (no local agent runs,
 > hooks or scripts).
 
@@ -351,7 +351,7 @@ may consent to the whole surface; what it can actually reach is still decided by
 your Soleon permissions on every request.
 
 The install prompt offers a **Soleon MCP server URL**, defaulting to the dev system
-(`https://mcp-dev.soleon.ai/mcp`). Point it at another environment to work there;
+(`https://oppizi.mcp-dev.soleon.ai/mcp`). Point it at another environment to work there;
 switch any time via `/plugin` → reconfigure → change the URL → `/reload-plugins`,
 then sign in again (sessions are per-environment).
 
@@ -497,7 +497,7 @@ reconnects:
 ```
 python3 scripts/soleon_call.py --list --grep knowledge
 python3 scripts/soleon_call.py search_knowledge_base '{"kb_id": "2ebb3c747a88", "query": "delete order"}'
-python3 scripts/soleon_call.py get_agent @args.json --server-url https://mcp.soleon.ai/mcp
+python3 scripts/soleon_call.py get_agent @args.json --server-url https://oppizi.mcp.soleon.ai/mcp
 ```
 
 It prints the tool's JSON answer, follows an agent tool call that answers
