@@ -195,8 +195,8 @@ class BackgroundCalls:
         with self._cond:
             running = sum(1 for c in self._calls.values() if not c.done)
         waiting = running > self._limit
-        return ("Started in the background as {id}.{wait} Carry on with other work. After it finishes, its result "
-                "arrives by itself, added to the result of your next tool call. Call {w} only when you have nothing "
+        return ("Started in the background as {id}.{wait} Carry on with other work. Its result will arrive "
+                "by itself after it finishes, added to the result of your next tool call. Call {w} only when you have nothing "
                 "else to do, or {s} if you no longer need it.").format(
             id=call.id, w=WAIT_TOOL, s=STOP_TOOL,
             wait=" {} calls are already running, so it starts when one of them finishes.".format(self._limit)

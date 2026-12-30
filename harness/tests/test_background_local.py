@@ -92,8 +92,8 @@ def test_a_helper_answers_at_once_and_its_result_rides_on_the_next_tool_call(tmp
     server, bg, gate, started = _server(tmp_path)
     out = server.call("subagent_research", {"task": "find sources"})
     # The platform loop's own words (maverick/agent/background.py started_text).
-    assert _text(out) == ("Started in the background as bg_1. Carry on with other work. After it finishes, its result "
-                          "arrives by itself, added to the result of your next tool call. Call wait_for_background "
+    assert _text(out) == ("Started in the background as bg_1. Carry on with other work. Its result will arrive "
+                          "by itself after it finishes, added to the result of your next tool call. Call wait_for_background "
                           "only when you have nothing else to do, or stop_background if you no longer need it.")
     assert _until(lambda: len(started) == 1)
     # The agent keeps working: another call answers while the helper runs.
