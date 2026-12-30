@@ -295,8 +295,8 @@ WHEN = datetime(2026, 11, 29, 21, 51, tzinfo=timezone.utc)
 
 
 def test_sent_at_without_an_agent_time_zone_is_the_containers_utc():
-    assert hooks.sent_at_line(WHEN) == "Sent at: 2026-11-29 21:51 (Sunday) (UTC, UTC+00:00)"
-    assert hooks.sent_at_line(WHEN, "") == "Sent at: 2026-11-29 21:51 (Sunday) (UTC, UTC+00:00)"
+    assert hooks.sent_at_line(WHEN) == "Sent at: 2026-11-29 21:51:00 (Sunday) (UTC, UTC+00:00)"
+    assert hooks.sent_at_line(WHEN, "") == "Sent at: 2026-11-29 21:51:00 (Sunday) (UTC, UTC+00:00)"
 
 
 def test_sent_at_uses_the_agents_own_time_zone_by_its_name():
@@ -304,12 +304,12 @@ def test_sent_at_uses_the_agents_own_time_zone_by_its_name():
         from zoneinfo import ZoneInfo
         ZoneInfo("America/New_York")
     except Exception:  # noqa: BLE001 — no zone database here: the UTC fallback is what this host writes
-        assert hooks.sent_at_line(WHEN, "America/New_York") == "Sent at: 2026-11-29 21:51 (Sunday) (UTC, UTC+00:00)"
+        assert hooks.sent_at_line(WHEN, "America/New_York") == "Sent at: 2026-11-29 21:51:00 (Sunday) (UTC, UTC+00:00)"
         return
     assert hooks.sent_at_line(datetime(2026, 11, 30, 2, 30, tzinfo=timezone.utc), "America/New_York") == \
-        "Sent at: 2026-11-29 21:30 (Sunday) (America/New_York, UTC-05:00)"
+        "Sent at: 2026-11-29 21:30:00 (Sunday) (America/New_York, UTC-05:00)"
     assert hooks.sent_at_line(WHEN, "America/New_York") == \
-        "Sent at: 2026-11-29 16:51 (Sunday) (America/New_York, UTC-05:00)"
+        "Sent at: 2026-11-29 16:51:00 (Sunday) (America/New_York, UTC-05:00)"
 
 
 def _zone_database() -> bool:
@@ -324,7 +324,7 @@ def test_a_name_that_is_no_zone_is_written_as_the_platform_writes_it():
     """The platform: its UTC clock under the name it was given. With no zone database here a real zone
     cannot be told from a wrong one: UTC under "UTC", never a wrong offset under the zone's name."""
     expected = "(Not/A_Zone, UTC+00:00)" if _zone_database() else "(UTC, UTC+00:00)"
-    assert hooks.sent_at_line(WHEN, "Not/A_Zone") == "Sent at: 2026-11-29 21:51 (Sunday) " + expected
+    assert hooks.sent_at_line(WHEN, "Not/A_Zone") == "Sent at: 2026-11-29 21:51:00 (Sunday) " + expected
 
 
 def test_the_start_hook_reads_the_zone_from_the_agents_config(tmp_path, monkeypatch):

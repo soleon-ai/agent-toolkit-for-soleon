@@ -149,7 +149,7 @@ def test_start_gives_a_pulled_agent_the_platforms_sent_at_line(tmp_path, capsys)
     assert hooks.main(["start"], stream=io.StringIO(json.dumps(_hook(agent_dir)))) == 0
     out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])["hookSpecificOutput"]
     assert out["hookEventName"] == "SubagentStart"
-    assert re.fullmatch(r"Sent at: \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(\w+day\) \(.+, UTC[+-]\d{2}:\d{2}\)", out["additionalContext"])
+    assert re.fullmatch(r"Sent at: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \(\w+day\) \(.+, UTC[+-]\d{2}:\d{2}\)", out["additionalContext"])
     assert hooks.main(["start"], stream=io.StringIO(json.dumps(_hook(agent_dir, agent_type="code-reviewer")))) == 0
     assert capsys.readouterr().out == ""
 

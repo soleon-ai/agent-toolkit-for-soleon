@@ -49,6 +49,24 @@ def test_an_earlier_answer_on_the_agents_former_model_does_not_stop_a_follow_up(
     assert lr.models_since_the_request(records) == ["claude-opus-5-6"] * 2
 
 
+@pytest.mark.parametrize("thinking, line", [
+    ("Two cards fit. **Next** I need the 3.5 in offer block", "Next I need the 3.5 in offer block"),
+    ("- See [their page](https://a.co/x) and https://b.co/y?k=1 first.\n", "See their page and first."),
+    ("The key is AKIAABCDEFGHIJKLMNOP.", "The key is [REDACTED]."),
+    ("word " * 60, ("word " * 31).strip() + "\u2026"),
+    ("", None), ("...\n", None),
+])
+def test_the_thinking_line_is_the_platforms(thinking, line):
+    assert lr.thinking_line(thinking) == line
+
+
+def test_thinking_shows_only_with_the_agents_own_setting(tmp_path):
+    assert not lr.shows_thinking(tmp_path)
+    for value, shown in (("off", False), ("on", True)):
+        (tmp_path / "config.json").write_text(json.dumps({"loop": {"liveThinking": value}}))
+        assert lr.shows_thinking(tmp_path) is shown
+
+
 def _helper(tmp_path, answered):
     (tmp_path / "config.json").write_text(json.dumps({"loop": {"tokenBudgetEnabled": False}}))
     seen = {}

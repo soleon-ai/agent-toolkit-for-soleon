@@ -148,7 +148,7 @@ def sent_at_line(when: Optional[datetime] = None, zone: str = "") -> str:
     now = moment.astimezone(tz if tz is not None else timezone.utc)
     offset = now.strftime("%z")
     offset_fmt = "{}:{}".format(offset[:3], offset[3:]) if len(offset) == 5 else offset
-    return "Sent at: {} ({}, UTC{})".format(now.strftime("%Y-%m-%d %H:%M (%A)"), tz_name, offset_fmt)
+    return "Sent at: {} ({}, UTC{})".format(now.strftime("%Y-%m-%d %H:%M:%S (%A)"), tz_name, offset_fmt)
 
 
 #: Where the PreToolUse capture keeps the request a pulled agent's run was started or resumed with

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What makes a LOCAL run of a pulled agent match the platform's (Dan 2026-12-29).
 
-Three things a local run got from Claude Code, and nobody had chosen:
+Four things a local run got from Claude Code, and nobody had chosen:
 
 * **The model.** The pull stored the family name ("opus") and Claude Code
   decided which version that is. Its 2.1.354 build moved "opus" from 5.5 to 5.6,
@@ -12,6 +12,9 @@ Three things a local run got from Claude Code, and nobody had chosen:
 * **Text and a tool of its own** (`RUN_ENV`): an environment note about this
   computer, a page of instructions for publishing web pages, the `advisor`
   tool, and tool descriptions cut near 4,100 characters.
+* **Its thinking blank** (`RUN_ARGS`, `thinking_line`): the platform asks the
+  model for a summary of its thinking and, with the agent's Live thinking on,
+  shows the latest sentence while it works.
 * **A helper's effort and length** (`StepLimit`): on the platform a helper works
   at the agent's effort and closes at its step limit with one last answer made
   from what it has.
@@ -155,7 +158,15 @@ RUN_ENV = {
     "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1",
     "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH": "100000",
     "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
+    # The platform's containers run in UTC. Claude Code tells the agent the date on this computer's clock, which
+    # in the evening was the day before the one in the message's own "Sent at:" line.
+    "TZ": "UTC",
 }
+
+#: The options an app starts the run's Claude Code with, beside `RUN_ENV`: the platform asks for the thinking
+#: `summarized` (Claude Code: blank), and with `--output-format stream-json` the agent's own blocks arrive as they
+#: are finished, its thinking among them (`thinking_line`).
+RUN_ARGS = ("--thinking-display", "summarized", "--forward-subagent-text")
 
 #: The platform conversation a run belongs to, when an app names it: on Soleon
 #: each new design (thread) is its own conversation.
@@ -165,6 +176,62 @@ CONVERSATION_ENV = "SOLEON_CONVERSATION"
 def conversation_from_env(env: Optional[Dict[str, str]] = None) -> Optional[str]:
     value = str((os.environ if env is None else env).get(CONVERSATION_ENV) or "").strip()
     return value if re.match(r"^[0-9a-f]{24}$", value) else None
+
+
+# ---------------------------------------------------------------------------
+# live thinking (agent-infra containers/shared/thinking_line.py: copy the rules together)
+# ---------------------------------------------------------------------------
+
+THINKING_MAX = 160
+_SENTENCE_END = re.compile("[.!?]+[\"'\u2019\u201d)\\]]*(?=\\s)|\n")
+_MARKUP = re.compile(r"[*_`#]+")
+_BULLET = re.compile("^\\s*(?:[-\u2022]|\\d+[.)])\\s+")
+#: payload_scrub._PATTERNS and progress_state.clean_message: no secret, link or mention in the line.
+_SECRETS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S),
+    re.compile(r"(?i)\bauthorization\s*:\s*bearer\s+[A-Za-z0-9._\-]+"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{20,}"),
+    re.compile(r"\bxox[bp]-[A-Za-z0-9-]+"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{13,}\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}\b"),
+)
+_MD_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_ANGLE = re.compile(r"<[@!#][^>]*>|<[^>|\s]+\|([^>]*)>")
+_DROPPED = re.compile(r"(?:https?://|www\.)\S+|@(?:channel|here|everyone)\b|"
+                      r"\[(?:ATTACHMENT|SCREENSHOT|NAVIGATE|REACTION)[^\]]*\]?", re.I)
+
+
+def shows_thinking(agent_dir: Path) -> bool:
+    """The agent's Live thinking setting (`loop.liveThinking`: exactly "on")."""
+    loop = _json(Path(agent_dir) / "config.json").get("loop")
+    return isinstance(loop, dict) and loop.get("liveThinking") == "on"
+
+
+def _redacted(text: str) -> str:
+    for pattern in _SECRETS:
+        text = pattern.sub("[REDACTED]", text)
+    return text
+
+
+def thinking_line(thinking: Any) -> Optional[str]:
+    """The line a person sees for a piece of the agent's thinking summary: its latest complete sentence as one
+    plain line, or None. Claude Code hands a sub-agent's thinking over when that block is finished, so the end
+    of the text ends a sentence here."""
+    text = _redacted(str(thinking or "").strip()) + "\n"
+    ends = [m.end() for m in _SENTENCE_END.finditer(text)]
+    for start, end in reversed(list(zip([0] + ends[:-1], ends))):
+        piece = " ".join(_MARKUP.sub("", _BULLET.sub("", text[start:end])).split())
+        if not any(ch.isalnum() for ch in piece):
+            continue
+        piece = _ANGLE.sub(lambda m: m.group(1) or "", _MD_LINK.sub(lambda m: m.group(1), _redacted(piece)))
+        piece = " ".join(_DROPPED.sub("", piece).split())
+        if len(piece) > THINKING_MAX:
+            cut = piece[:THINKING_MAX - 1]
+            space = cut.rfind(" ")
+            piece = (cut[:space] if space >= THINKING_MAX // 2 else cut).rstrip(" ,;:-") + "\u2026"
+        return piece if any(ch.isalnum() for ch in piece) else None
+    return None
 
 
 # ---------------------------------------------------------------------------
