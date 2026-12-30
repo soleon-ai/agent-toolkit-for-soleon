@@ -49,6 +49,7 @@ from soleon_agent_tools_mcp import (  # noqa: E402
     extraction_args,
     mint_turn_id,
 )
+import soleon_local_run  # noqa: E402
 from soleon_mcp_client import (  # noqa: E402
     DEFAULT_SERVER_URL,
     SoleonClientError,
@@ -726,6 +727,7 @@ def stop(hook: Dict[str, Any], client_factory=SoleonMcpClient, now=None) -> int:
         _stderr("soleon: could not read the subagent transcript: {}".format(exc))
         return EXIT_OK
     turn = turn_from_transcript(records, hook.get("last_assistant_message"))
+    model_note = note_models(agent_dir, hook, records, now)
     turn_id = resolve_turn_id(agent_dir, hook.get("agent_id"), _epoch(turn.get("started_at")))
     try:
         pull = json.loads((agent_dir / "pull.json").read_text(encoding="utf-8"))
@@ -738,6 +740,7 @@ def stop(hook: Dict[str, Any], client_factory=SoleonMcpClient, now=None) -> int:
     # every file the agent handed over this turn (soleon_progress.py).
     local_names = {s["name"] for s in turn["steps"]}
     shown: List[str] = []
+    lead = [model_note] if model_note else []
     clients: List[Any] = []
     clients_lock = threading.Lock()
 
@@ -793,6 +796,7 @@ def stop(hook: Dict[str, Any], client_factory=SoleonMcpClient, now=None) -> int:
         except RuntimeError:  # already started and already done
             pass
     recorder.join()
+    shown = lead + list(shown or [])
     if "error" in recorded:
         return _not_recorded(recorded["error"], shown)
     envelope = recorded.get("envelope")
@@ -803,6 +807,32 @@ def stop(hook: Dict[str, Any], client_factory=SoleonMcpClient, now=None) -> int:
         sys.stdout.write(json.dumps({"systemMessage": "\n".join(shown)}) + "\n")
         sys.stdout.flush()
     return EXIT_OK
+
+
+#: The models that answered an agent's newest run, beside the one it is set to. An app that drives local
+#: runs reads it: a run answered by another model is a failed run.
+MODELS_FILE = ".local-models.json"
+
+
+def note_models(agent_dir: Path, hook: Dict[str, Any], records: List[Dict[str, Any]], now=None) -> Optional[str]:
+    """Write MODELS_FILE; the message for the person when another model answered any part of the run."""
+    answered: Dict[str, int] = {}
+    for model in soleon_local_run.models_since_the_request(records):
+        if not model.startswith("<"):
+            answered[model] = answered.get(model, 0) + 1
+    expected = soleon_local_run.expected_model(agent_dir, hook.get("agent_type"))
+    wrong = soleon_local_run.wrong_models(answered, expected)
+    try:
+        (agent_dir / MODELS_FILE).write_text(json.dumps({
+            "agentId": hook.get("agent_id"), "expected": expected, "answered": answered, "wrong": wrong,
+            "at": (now or time.time)()}), encoding="utf-8")
+    except OSError as exc:
+        _stderr("soleon: could not write {}: {}".format(MODELS_FILE, exc))
+    if not wrong:
+        return None
+    message = "Soleon: WRONG MODEL. {}.".format(soleon_local_run.wrong_model_message(wrong, str(expected)))
+    _stderr(message)
+    return message
 
 
 def _not_recorded(reason: str, shown: Optional[List[str]] = None) -> int:

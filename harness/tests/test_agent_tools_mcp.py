@@ -508,6 +508,26 @@ class _Proc:
         self.stdout, self.stderr, self.returncode = stdout, stderr, returncode
 
 
+def _streams(fake_run):
+    """`fake_run` as the process a helper with a step limit runs in: its output
+    arrives line by line, as Claude Code's event stream does."""
+    import io
+
+    def popen(cmd, **opts):
+        proc = fake_run(cmd, **opts)
+
+        class Process:
+            stdout, stderr, returncode = io.StringIO(proc.stdout), io.StringIO(proc.stderr), proc.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                pass
+        return Process()
+    return popen
+
+
 def _runner(tmp_path, answer=None, calls=None, **kw):
     calls = calls if calls is not None else []
     # These tests are about the worker's isolation and approvals; the message
@@ -520,7 +540,7 @@ def _runner(tmp_path, answer=None, calls=None, **kw):
             {"type": "result", "subtype": "success", "is_error": False, "result": "3 unread from investors"}))
     return shim.LocalWorkerRunner(slug=SLUG, tools_path=str(tmp_path / "tools.json"),
                                   server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet",
-                                  binary="/opt/claude", runner=fake_run, **kw), calls
+                                  binary="/opt/claude", runner=fake_run, popen=_streams(fake_run), **kw), calls
 
 
 def _server(tmp_path, runner, tools=None):
@@ -561,6 +581,7 @@ def test_a_worker_can_receive_a_full_platform_result(tmp_path, monkeypatch):
     runner = shim.LocalWorkerRunner(slug=SLUG, tools_path=str(tmp_path / "tools.json"),
                                     server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet",
                                     binary="/opt/claude", runner=fake_run)
+    runner._popen = _streams(fake_run)
     monkeypatch.delenv("MAX_MCP_OUTPUT_TOKENS", raising=False)
     _server(tmp_path, runner).call("mcp_gmail_read", {"prompt": "read the notes"})
     monkeypatch.setenv("MAX_MCP_OUTPUT_TOKENS", "200000")
@@ -583,7 +604,8 @@ def test_the_worker_is_isolated_and_holds_only_the_integrations_tools(tmp_path):
     assert "--strict-mcp-config" in cmd and "--no-session-persistence" in cmd
     assert flags["--permission-mode"] == "dontAsk"
     assert flags["--allowedTools"] == "mcp__soleon-agent-tools"
-    assert flags["--max-turns"] == "12"                          # the platform's iteration cap
+    # a backstop only: the platform's 12 steps are kept by StepLimit, which closes with an answer
+    assert flags["--max-turns"] == "14"
     server = json.loads(flags["--mcp-config"])["mcpServers"]["soleon-agent-tools"]
     args = server["args"]
     assert args[args.index("--only") + 1] == "mcp_gmail_read::search_emails,mcp_gmail_read::read_email"
@@ -607,6 +629,7 @@ def test_a_long_worker_prompt_reaches_the_cli_in_a_file(tmp_path):
     runner = shim.LocalWorkerRunner(slug=SLUG, tools_path=str(tmp_path / "tools.json"),
                                     server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet",
                                     binary="/opt/claude", runner=fake_run)
+    runner._popen = _streams(fake_run)
     prompt = "You run code. " + "A rule of the sandbox. " * 4000          # ~92,000 characters
     long_wrapper = dict(WRAPPER, localWorker=dict(WRAPPER["localWorker"], prompt=prompt))
     out = _server(tmp_path, runner, tools=[long_wrapper] + MEMBERS).call("mcp_gmail_read", {"prompt": "build the file"})
@@ -871,7 +894,7 @@ def _delegate_runner(tmp_path, calls, **kw):
     return shim.LocalDelegateRunner(delegates=shim.load_delegates(str(tmp_path)), slug=SLUG,
                                     tools_path=str(tmp_path / "tools.json"),
                                     server_url="https://mcp-dev.oppizi.com/mcp", model="sonnet",
-                                    binary="/opt/claude", runner=fake_run, **kw)
+                                    binary="/opt/claude", runner=fake_run, popen=_streams(fake_run), **kw)
 
 
 def _mcp_config(cmd):
@@ -1306,7 +1329,8 @@ def test_the_worker_runs_read_only_with_the_platform_workers_prompt(tmp_path):
                                    model="opus", binary="claude")
     cmd = runner.worker_command("review the pictures", turn="t1")
     assert cmd[cmd.index("--system-prompt") + 1] == shim.WORKER_PROMPT
-    assert cmd[cmd.index("--max-turns") + 1] == "15"
+    # 8 steps, as on the platform at every effort (it was 15 here), plus the backstop's two
+    assert cmd[cmd.index("--max-turns") + 1] == "10"
     servers = json.loads(cmd[cmd.index("--mcp-config") + 1])["mcpServers"]
     assert "--read-only" in servers["soleon-workspace"]["args"]
     tool_args = servers["soleon-agent-tools"]["args"]

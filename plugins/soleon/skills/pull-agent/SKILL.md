@@ -158,15 +158,21 @@ never ask when it is false** — "this agent runs on
 one possible answer, and asking it hands the person a decision you have
 already made (USER 2026-09-23).
 - **`ask: false`** → use `suggested`. Don't stop and don't confirm; say it in
-  passing in Step 6's report ("running locally on sonnet — the local build of
-  the model Soleon runs it on") and mention once that they can say "use opus"
-  to change it.
-- **`ask: true`** → there is no local alias for this model (Kimi, Nova, GLM, or
+  passing in Step 6's report ("running locally on claude-sonnet-5, the same
+  version Soleon runs it on"). It is the platform's EXACT version, never the
+  family name: Claude Code chooses the version behind a name like `opus`, and
+  its update of 2026-12-21 put local runs on another model than the platform
+  agent's. When the agent's model changes on Soleon, the next pull follows it.
+  A run answered by any other version is stopped with an error; never work
+  around that, report it.
+- **`ask: true`** → there is no local version of this model (Kimi, Nova, GLM, or
   a Claude family this toolkit does not map yet). Say so with the `warning`,
   and ask which to use — no default, and never pick silently. When it is not a
   Claude model at all, say the local run reasons on a different model family,
   so its behaviour will differ.
-Only the aliases in `choices` are valid answers.
+The families in `choices` are the answers to offer. A family other than the
+agent's own makes a local run that does not show what the agent does on Soleon;
+materialize says so in `warnings`, and the report repeats it.
 
 ### Step 6 — Materialize
 ```

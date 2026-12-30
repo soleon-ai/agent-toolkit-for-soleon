@@ -58,6 +58,9 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional, Tuple
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import soleon_local_run  # noqa: E402
+
 #: shared/budget_contract.py
 DEFAULT_LIMIT = 500_000
 #: shared/token_budget.py — the loop stops using tools at this share.
@@ -816,6 +819,15 @@ def agent_pretool(hook: Dict[str, Any]) -> int:
     if found is None:
         return 0
     agent_dir, is_subagent = found
+    # Answered by another model than the agent's: nothing this run makes counts, so it stops here.
+    expected = soleon_local_run.expected_model(agent_dir, hook.get("agent_type"))
+    wrong = soleon_local_run.wrong_models(soleon_local_run.transcript_models(
+        subagent_transcript(hook.get("transcript_path"), str(agent_id))), expected) if expected else []
+    if wrong:
+        clear_room(agent_dir)
+        _deny("Soleon: {}. Every tool call of this run is refused. Do not try another tool: reply with exactly "
+              "this message.".format(soleon_local_run.wrong_model_message(wrong, expected)))
+        return 0
     budget = budget_of(agent_dir)
     if budget <= 0:
         return 0

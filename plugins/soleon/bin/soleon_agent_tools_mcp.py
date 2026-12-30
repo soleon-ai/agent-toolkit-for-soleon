@@ -49,6 +49,7 @@ from typing import Any, Dict, List, Optional, Tuple
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import soleon_background  # noqa: E402
+import soleon_local_run as local_run  # noqa: E402
 import soleon_message_budget as message_budget  # noqa: E402
 import soleon_parallel  # noqa: E402
 import soleon_platform_offer as offer  # noqa: E402
@@ -337,7 +338,8 @@ class ConversationTracker:
         self.path = path
         self.idle_s = idle_s
         self._now = now or __import__("time").time
-        self._id: Optional[str] = None
+        #: An app that drives the run names the conversation (one per design, as on Soleon).
+        self._id: Optional[str] = local_run.conversation_from_env()
         #: A step's calls run together, in this process and in the agent's other
         #: server: only one of them settles the id (see `current`).
         self._lock = threading.Lock()
@@ -700,10 +702,15 @@ def system_prompt_as_file(cmd: List[str]) -> Tuple[List[str], Optional[str]]:
     return cmd[:at] + ["--system-prompt-file", path] + cmd[at + 2:], path
 
 
-def _helper_env() -> Dict[str, str]:
-    """The helper's environment: ours, with the MCP result cap raised to fit a platform result
-    (never lowered when the person set a larger one)."""
-    env = dict(os.environ)
+def _helper_env(steps: Optional[local_run.StepLimit] = None) -> Dict[str, str]:
+    """The helper's environment: ours, without what Claude Code adds of its own
+    (`local_run.RUN_ENV`), with its own step limit (never its parent's), and with
+    the MCP result cap raised to fit a platform result (never lowered when the
+    person set a larger one)."""
+    env = {k: v for k, v in os.environ.items() if k not in (local_run.STEPS_ENV, local_run.CAP_ENV)}
+    env.update(local_run.RUN_ENV)
+    if steps is not None:
+        env.update(steps.env())
     try:
         current = int(env.get("MAX_MCP_OUTPUT_TOKENS") or 0)
     except ValueError:
@@ -714,6 +721,13 @@ def _helper_env() -> Dict[str, str]:
 #: already a stall: one local worker went silent after its first model call and held the agent for 20 minutes
 #: (2026-11-02), long enough for the agent's prompt cache to lapse and its budget to run out before delivery.
 SPAWN_WORKER_TIMEOUT_S = 600
+
+
+def _max_turns(cap: int) -> int:
+    """`--max-turns` for a helper of `cap` steps: only a backstop, past the last
+    pass and one refused call. At the cap itself Claude Code would end the run
+    with no answer, where the platform's helper gives one."""
+    return cap + 2
 
 
 class _Finished:
@@ -750,8 +764,11 @@ class LocalWorkerRunner:
 
     def __init__(self, *, slug: str, tools_path: str, server_url: str, model: str,
                  app_env: str = "dev", credentials: Optional[str] = None, binary: Optional[str] = None,
-                 runner=None, popen=None, timeout_s: float = LOCAL_WORKER_TIMEOUT_S):
+                 runner=None, popen=None, timeout_s: float = LOCAL_WORKER_TIMEOUT_S,
+                 effort: Optional[str] = None):
         self.slug = slug
+        #: The agent's own thinking level: a platform helper works at the agent's effort.
+        self.effort = effort
         self.tools_path = os.path.abspath(tools_path)
         self.server_url = server_url
         self.model = model
@@ -764,6 +781,12 @@ class LocalWorkerRunner:
         self.agent_dir = os.path.dirname(self.tools_path)
         #: Where a budgeted run's raw event stream is kept, one file per run (None: not kept).
         self.stream_log_dir: Optional[str] = None
+
+    def _model_args(self, model: Any = None, effort: Any = None) -> List[str]:
+        """The model and effort of a helper: its own, else the agent's. Without
+        `--effort` Claude Code used its own default level (Dan 2026-12-29)."""
+        level = str(effort or self.effort or "")
+        return ["--model", str(model or self.model)] + (["--effort", level] if level else [])
 
     def command(self, entry: Dict[str, Any], task: str, *, approved: bool, turn: Optional[str] = None,
                 budget_run: Optional[Tuple[str, str]] = None) -> List[str]:
@@ -782,7 +805,7 @@ class LocalWorkerRunner:
         mcp = {"mcpServers": {"soleon-agent-tools": {
             "type": "stdio", "command": sys.executable, "args": server_args}}}
         cmd = [self.binary or "", "-p", task,
-               "--model", self.model,
+               *self._model_args(),
                "--system-prompt", str(worker["prompt"]) + HELPER_PAGING_NOTE,
                "--setting-sources", "",
                "--tools", "",
@@ -797,7 +820,7 @@ class LocalWorkerRunner:
             cmd += ["--output-format", "json"]
         cap = worker.get("maxIterations")
         if isinstance(cap, int) and cap > 0:
-            cmd += ["--max-turns", str(cap)]
+            cmd += ["--max-turns", str(_max_turns(cap))]
         return cmd
 
     def run(self, entry: Dict[str, Any], task: str, *, approved: bool,
@@ -813,8 +836,9 @@ class LocalWorkerRunner:
                 "(CLAUDE_CODE_EXECPATH is unset and `claude` is not on PATH). Run this agent from "
                 "Claude Code, or install the CLI.".format(name), True)
         _log("{} → running its helper locally ({} tool(s))".format(name, len((local_worker_of(entry) or {}).get("members") or [])))
+        cap = (local_worker_of(entry) or {}).get("maxIterations")
         return self._execute(name, lambda budget_run: self.command(
-            entry, task, approved=approved, turn=turn, budget_run=budget_run), turn)
+            entry, task, approved=approved, turn=turn, budget_run=budget_run), turn, cap=cap)
 
     def _budget_message(self, turn: Optional[str], run_id: str) -> str:
         """The message a helper starting now belongs to: the one a pulled
@@ -823,18 +847,28 @@ class LocalWorkerRunner:
         return message_budget.Ledger(Path(self.agent_dir)).message_for_helper(
             "turn:{}".format(turn) if turn else "helper:" + run_id)
 
-    def _execute(self, name: Any, build, turn: Optional[str]) -> Dict[str, Any]:
+    def _execute(self, name: Any, build, turn: Optional[str], cap: Any = None) -> Dict[str, Any]:
         """Run the headless session `build(budget_run)` describes and render
-        its answer as this tool's result."""
+        its answer as this tool's result. `cap`: its step limit, closed as the
+        platform closes it (`local_run.StepLimit`); its steps are counted from
+        its event stream, so a capped run is streamed with no budget on too."""
         budget_run = None
+        steps = None
+        # The tool name leads the id, so the ledger says which helper spent what.
+        run_id = "{}-{}".format(name or "helper", __import__("uuid").uuid4().hex[:12])
         if message_budget.budget_of(Path(self.agent_dir)) > 0:
-            # The tool name leads the id, so the ledger says which helper spent what.
-            run_id = "{}-{}".format(name or "helper", __import__("uuid").uuid4().hex[:12])
             budget_run = (self._budget_message(turn, run_id), run_id)
+        if isinstance(cap, int) and cap > 1:
+            import tempfile
+            steps = local_run.StepLimit(os.path.join(tempfile.gettempdir(), "soleon-steps-" + run_id), cap)
+            steps.note(0)
         cmd, prompt_file = system_prompt_as_file(build(budget_run))
+        if steps and not budget_run:
+            at = cmd.index("--output-format")
+            cmd = cmd[:at] + ["--output-format", "stream-json", "--verbose"] + cmd[at + 2:]
         try:
-            if budget_run:
-                proc = self._stream(cmd, *budget_run)
+            if budget_run or steps:
+                proc = self._stream(cmd, budget_run[0] if budget_run else None, run_id, steps=steps)
             elif soleon_background.in_call():
                 proc = self._run_stoppable(cmd)
             else:
@@ -844,14 +878,22 @@ class LocalWorkerRunner:
                 except subprocess.TimeoutExpired:
                     proc = None
         finally:
-            if prompt_file:
-                try:
-                    os.remove(prompt_file)
-                except OSError:
-                    _log("could not delete the helper prompt file {}".format(prompt_file))
+            for leftover in (prompt_file, steps.path if steps else None):
+                if leftover:
+                    try:
+                        os.remove(leftover)
+                    except OSError:
+                        _log("could not delete the helper's file {}".format(leftover))
         if proc is None:
             return _text_result("{}'s local helper was still running after {} s and was stopped; carry on "
                                 "without its answer.".format(name, int(self.timeout_s)), True)
+        expected = cmd[cmd.index("--model") + 1] if "--model" in cmd else None
+        used = (self._parse(proc) or {}).get("modelUsage")
+        # Claude Code also books small calls of its own on another model, so the helper's must be THERE.
+        if local_run.is_exact(expected) and isinstance(used, dict) and used \
+                and not any(local_run.same_model(m, expected) for m in used):
+            return _text_result("{}'s local helper was stopped: {}.".format(
+                name, local_run.wrong_model_message(sorted(used), expected)), True)
         return self._render(name, proc)
 
     def _run_stoppable(self, cmd: List[str]) -> Any:
@@ -868,9 +910,11 @@ class LocalWorkerRunner:
             return None
         return _Finished(stdout=out or "", stderr=err or "", returncode=proc.returncode)
 
-    def _stream(self, cmd: List[str], message: str, run_id: str) -> Any:
-        """Run a budgeted helper, booking each model call in the message's
-        ledger as it streams in. Returns a finished-process-like object whose
+    def _stream(self, cmd: List[str], message: Optional[str], run_id: str,
+                steps: Optional[local_run.StepLimit] = None) -> Any:
+        """Run a helper whose model calls are followed as they stream in: each
+        is counted in `steps`, and booked in the message's ledger (`message`
+        None: no budget is on). Returns a finished-process-like object whose
         stdout is the final `result` event (what `_render` reads), or None on
         timeout. The finished run's `modelUsage` replaces the running sum — the
         stream's per-call output counts are the first chunk's, not the final."""
@@ -881,7 +925,7 @@ class LocalWorkerRunner:
         tail: List[str] = []
         err: List[str] = []
         proc = self._popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                           stdin=subprocess.DEVNULL, env=_helper_env(), **UTF8_PIPES)
+                           stdin=subprocess.DEVNULL, env=_helper_env(steps), **UTF8_PIPES)
         soleon_background.track(proc)
         log = None
         if self.stream_log_dir:
@@ -903,8 +947,11 @@ class LocalWorkerRunner:
                     continue
                 booked = message_budget.stream_call_tokens(event)
                 if booked:
+                    if steps is not None and booked[0] not in calls:
+                        steps.note(len(calls) + 1)
                     calls[booked[0]] = booked[1]
-                    ledger.note_helper(message, run_id, sum(calls.values()))
+                    if message:
+                        ledger.note_helper(message, run_id, sum(calls.values()))
 
         def read_err():
             err.append(proc.stderr.read())
@@ -922,8 +969,9 @@ class LocalWorkerRunner:
             t.join(timeout=5)
         if log:
             log.close()
-        ledger.note_helper(message, run_id,
-                           message_budget.result_tokens(result) if result.get("modelUsage") else sum(calls.values()))
+        if message:
+            ledger.note_helper(message, run_id, message_budget.result_tokens(result)
+                               if result.get("modelUsage") else sum(calls.values()))
         if returncode is None:
             return None
         stdout = json.dumps(result) if result else "".join(tail)
@@ -1030,7 +1078,7 @@ class LocalDelegateRunner(LocalWorkerRunner):
                 tools_args += ["--only", ",".join(spec["external"])]
                 servers["soleon-agent-tools"] = {"type": "stdio", "command": sys.executable, "args": tools_args}
         cmd = [self.binary or "", "-p", task,
-               "--model", str(spec.get("model") or self.model),
+               *self._model_args(spec.get("model"), spec.get("effort")),
                "--system-prompt", str(spec["system"]),
                "--setting-sources", "",
                "--tools", "",
@@ -1038,6 +1086,8 @@ class LocalDelegateRunner(LocalWorkerRunner):
                "--allowedTools", ",".join("mcp__" + n for n in servers),
                "--permission-mode", "dontAsk",
                "--no-session-persistence"]
+        if spec["kind"] == "subagent":
+            cmd += ["--max-turns", str(_max_turns(local_run.HELPER_STEP_CAP))]
         if budget_run:
             cmd += ["--output-format", "stream-json", "--verbose", "--settings",
                     json.dumps(message_budget.helper_hook_settings(self.agent_dir, *budget_run))]
@@ -1060,7 +1110,8 @@ class LocalDelegateRunner(LocalWorkerRunner):
                 "(CLAUDE_CODE_EXECPATH is unset and `claude` is not on PATH).".format(shown), True)
         _log("{} → running the {} locally".format(label, spec["kind"]))
         return self._execute(label, lambda budget_run: self.delegate_command(
-            delegate_id, task, turn=turn, budget_run=budget_run), turn)
+            delegate_id, task, turn=turn, budget_run=budget_run), turn,
+            cap=local_run.HELPER_STEP_CAP if spec["kind"] == "subagent" else None)
 
 
 # ---------------------------------------------------------------------------
@@ -1125,8 +1176,9 @@ WORKER_PROMPT = (
     "actually has. Stop once you can answer confidently. For lookups use your read tools."
 )
 
-#: maverick `worker._WORKER_MAX_ITERATIONS`.
-WORKER_MAX_ITERATIONS = 15
+#: The platform's step limit for a helper. 15 (`worker._WORKER_MAX_ITERATIONS`) is only the hard ceiling: the
+#: agent's effort lowers it to 8 at every level, and local helpers ran to 15 until Dan 2026-12-29.
+WORKER_MAX_ITERATIONS = local_run.HELPER_STEP_CAP
 
 # maverick `worker._classifies_as_read` and its deny / view sets, mirrored.
 _WORKER_READ_PREFIXES = (
@@ -1240,7 +1292,7 @@ class LocalSpawnWorker(LocalWorkerRunner):
         if names:
             servers["soleon-agent-tools"] = {"type": "stdio", "command": sys.executable, "args": tools_args}
         cmd = [self.binary or "", "-p", task,
-               "--model", self.model,
+               *self._model_args(),
                "--system-prompt", WORKER_PROMPT,
                "--setting-sources", "",
                "--tools", "",
@@ -1248,7 +1300,7 @@ class LocalSpawnWorker(LocalWorkerRunner):
                "--allowedTools", ",".join("mcp__" + n for n in servers),
                "--permission-mode", "dontAsk",
                "--no-session-persistence",
-               "--max-turns", str(WORKER_MAX_ITERATIONS)]
+               "--max-turns", str(_max_turns(WORKER_MAX_ITERATIONS))]
         if budget_run:
             cmd += ["--output-format", "stream-json", "--verbose", "--settings",
                     json.dumps(message_budget.helper_hook_settings(self.agent_dir, *budget_run))]
@@ -1268,7 +1320,7 @@ class LocalSpawnWorker(LocalWorkerRunner):
         _log("spawn_worker → running a read-only worker locally")
         self.stream_log_dir = os.path.join(self.agent_dir, ".local-workers")
         out = self._execute("spawn_worker", lambda budget_run: self.worker_command(
-            task, turn=turn, budget_run=budget_run), turn)
+            task, turn=turn, budget_run=budget_run), turn, cap=WORKER_MAX_ITERATIONS)
         if out.get("isError"):
             return out
         # The platform's envelope, so the agent tells a worker's answer from a tool's.
@@ -2035,6 +2087,15 @@ def _pulled_model(agent_dir: str) -> str:
     return model or "sonnet"
 
 
+def _pulled_effort(agent_dir: str) -> Optional[str]:
+    """The thinking level the agent itself was pulled at (pull.json), None from an older pull."""
+    try:
+        with open(os.path.join(agent_dir, "pull.json"), "r", encoding="utf-8") as fh:
+            return str((json.load(fh) or {}).get("effort") or "") or None
+    except (OSError, ValueError):
+        return None
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--slug", required=True)
@@ -2086,6 +2147,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             else TurnTracker(os.path.join(agent_dir, TURN_FILE_NAME)))
     workers = None
     model = args.model or _pulled_model(agent_dir)
+    effort = _pulled_effort(agent_dir)
     # Every server answers its code runs' model calls locally — the agent's
     # and each worker's — on the agent's local model.
     local_model = LocalModelAnswerer(model, claude_binary, log=_log)
@@ -2094,7 +2156,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         # (`--only`) holds an integration's individual tools and never a
         # wrapper, so a worker can never start another worker.
         workers = LocalWorkerRunner(slug=args.slug, tools_path=args.tools, server_url=args.server_url,
-                                    model=model, app_env=args.app_env, credentials=args.credentials)
+                                    model=model, app_env=args.app_env, credentials=args.credentials,
+                                    effort=effort)
     delegates = load_delegates(agent_dir)
     if args.delegates is not None:
         delegate_ids = [n.strip() for n in args.delegates.split(",") if n.strip()]
@@ -2111,11 +2174,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         delegate_runner = LocalDelegateRunner(
             delegates=delegates, budget_message=args.budget_message,
             slug=args.slug, tools_path=args.tools, server_url=args.server_url,
-            model=args.model or _pulled_model(agent_dir), app_env=args.app_env, credentials=args.credentials)
+            model=model, app_env=args.app_env, credentials=args.credentials, effort=effort)
     spawner = None
     if args.only is None and workers_enabled(agent_dir):
         spawner = LocalSpawnWorker(slug=args.slug, tools_path=args.tools, server_url=args.server_url,
-                                   model=args.model or _pulled_model(agent_dir), app_env=args.app_env,
+                                   model=model, app_env=args.app_env, effort=effort,
                                    credentials=args.credentials, timeout_s=SPAWN_WORKER_TIMEOUT_S)
     # Only the agent's own server is started from ~/.claude/agents/<slug>.md; a helper's, worker's or
     # member's server is started by this one (--only, --turn, --worker) and follows it.

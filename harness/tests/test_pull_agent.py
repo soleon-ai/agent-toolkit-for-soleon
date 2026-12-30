@@ -85,7 +85,7 @@ def test_materialize_writes_the_layout(pulled):
     # pull.json
     pull = json.loads((agent_dir / "pull.json").read_text())
     assert pull["slug"] == SLUG and pull["source"] == "draft" and pull["draftEtag"] == "1726560000000"
-    assert pull["model"] == "sonnet" and pull["serverUrl"] == SERVER_URL and pull["namespace"] == "soleon_abc"
+    assert pull["model"] == "claude-sonnet-4-5-20250929" and pull["serverUrl"] == SERVER_URL and pull["namespace"] == "soleon_abc"
     assert pull["pulledAt"].endswith("Z")
 
 
@@ -98,7 +98,7 @@ def test_subagent_frontmatter_and_body(pulled):
     assert f"name: {SLUG}\n" in fm
     assert 'description: "Soleon agent \\"Demo Agent\\" — local emulation (pulled ' in fm
     assert "Use when the user wants to talk to or test Demo Agent." in fm
-    assert "model: sonnet\n" in fm
+    assert "model: claude-sonnet-4-5-20250929\n" in fm
     assert "effort: high\n" in fm  # thorough → high
     # An EMPTY tools list, on purpose: a subagent's `tools:` is resolved against
     # the parent session's pool before its inline servers connect, so naming the
@@ -172,7 +172,7 @@ def test_helper_subagents_and_workflows(pulled):
     assert not (agents / f"{SLUG}--subagent_off1.md").exists()  # disabled → no file
     fm = _frontmatter(res.read_text(encoding="utf-8"))
     assert f"name: {SLUG}--subagent_res1\n" in fm
-    assert "model: sonnet\n" in fm  # inherit → the chosen model
+    assert "model: claude-sonnet-4-5-20250929\n" in fm  # inherit → the chosen model
     assert "effort: low\n" in fm  # its own band: swift → low
     # The helper's tool SUBSET rides the inline server's `--only`, never the
     # `tools:` line (which cannot see inline servers — see the main-agent test).
@@ -186,7 +186,7 @@ def test_helper_subagents_and_workflows(pulled):
     body = res.read_text(encoding="utf-8")
     assert "Research carefully." in body and "find a source" in body and "write copy" in body
     fm_w = _frontmatter(wri.read_text(encoding="utf-8"))
-    assert "model: opus\n" in fm_w  # its own opus model id → opus
+    assert "model: claude-opus-4-6\n" in fm_w  # its own model id, exactly
     assert "effort: high\n" in fm_w  # no own band → the agent's
     assert "\ntools: []\n" in fm_w
     # no external tools → the workspace server only; the tool server is omitted
@@ -216,7 +216,8 @@ def test_helper_subagents_and_workflows(pulled):
     assert {k: v["modelName"] for k, v in d.items()} == {
         "subagent_res1": "researcher_subagent", "subagent_wri1": "writer_subagent",
         "workflow_mgr1": "research_team_workflow", "workflow_peer1": "debate_workflow"}
-    assert d["subagent_res1"]["model"] == "sonnet" and d["subagent_wri1"]["model"] == "opus"
+    assert d["subagent_res1"]["model"] == "claude-sonnet-4-5-20250929"
+    assert d["subagent_wri1"]["model"] == "claude-opus-4-6"
     assert set(d["subagent_res1"]["external"]) == {"custom_echo-server_read", "web_search"}
     assert d["subagent_wri1"]["external"] == []
     assert "Research carefully." in d["subagent_res1"]["system"]
@@ -278,10 +279,10 @@ def test_materialize_refuses_a_pending_tools_envelope(tmp_path):
 
 
 @pytest.mark.parametrize("platform_model, suggested, warns", [
-    ("us.anthropic.claude-opus-4-6-v1", "opus", False),
-    ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "sonnet", False),
-    ("global.anthropic.claude-haiku-4-5-20251001-v1:0", "haiku", False),
-    ("us.anthropic.claude-fable-5-1", "fable", False),
+    ("us.anthropic.claude-opus-4-6-v1", "claude-opus-4-6", False),
+    ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "claude-sonnet-4-5-20250929", False),
+    ("global.anthropic.claude-haiku-4-5-20251001-v1:0", "claude-haiku-4-5-20251001", False),
+    ("us.anthropic.claude-fable-5-1", "claude-fable-5-1", False),
     ("moonshot.kimi-k2-thinking", None, True),
     ("us.amazon.nova-pro-v1:0", None, True),
     ("", None, True),
@@ -299,7 +300,7 @@ def test_a_model_that_maps_is_an_answer_not_a_question():
     run it locally on sonnet?", a question with one possible answer. `ask` is
     decided here so the skill cannot ask it again."""
     decision = pull_agent.model_decision("us.anthropic.claude-sonnet-5")
-    assert decision["suggested"] == "sonnet" and decision["ask"] is False
+    assert decision["suggested"] == "claude-sonnet-5" and decision["ask"] is False
     assert decision["warning"] is None
 
 
@@ -332,7 +333,8 @@ def test_default_model_subcommand_reads_the_prompt_model(tmp_path):
     proc = _run("default-model", "--dir", str(agent_dir), "--plugin-root", str(PLUGIN), cwd=tmp_path)
     assert proc.returncode == 0, proc.stderr
     out = json.loads(proc.stdout)
-    assert out == {"platformModel": DOCUMENT["model"], "suggested": "sonnet", "ask": False,
+    assert out == {"platformModel": DOCUMENT["model"], "ask": False,
+                   "suggested": pull_agent.suggest_local_model(DOCUMENT["model"])[0],
                    "warning": None, "choices": ["opus", "sonnet", "haiku", "fable"]}
 
 

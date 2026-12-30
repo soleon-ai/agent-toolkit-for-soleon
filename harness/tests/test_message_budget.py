@@ -413,7 +413,8 @@ def test_with_the_budget_off_a_helper_runs_as_before(tmp_path):
     runner.run(WRAPPER, "x", approved=False, turn="t1")
     cmd, _ = calls[0]
     flags = dict(zip(cmd, cmd[1:]))
-    assert flags["--output-format"] == "json" and "--settings" not in cmd
+    # streamed for its step count (its limit holds with no budget too), with no budget hook and no ledger
+    assert flags["--output-format"] == "stream-json" and "--settings" not in cmd
     assert not (agent_dir / mb.LEDGER_NAME).exists()
 
 

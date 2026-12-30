@@ -62,17 +62,29 @@ def _import_document_module(plugin_root: Path):
 LOCAL_MODELS = ("opus", "sonnet", "haiku", "fable")
 
 
+def _local_run():
+    """bin/soleon_local_run.py: the rules of a local run, shared with the hooks and the tool servers."""
+    bin_dir = str(Path(__file__).resolve().parents[3] / "bin")
+    if bin_dir not in sys.path:
+        sys.path.insert(0, bin_dir)
+    import soleon_local_run
+    return soleon_local_run
+
+
 def suggest_local_model(platform_model: str) -> Tuple[Optional[str], Optional[str]]:
-    """(suggested alias | None, warning | None) for a Bedrock model id.
+    """(the local model | None, warning | None) for a Bedrock model id.
 
     A suggestion is an ANSWER, not a proposal: `us.anthropic.claude-sonnet-5`
-    runs locally on `sonnet`, and there is nothing for the person to decide.
+    runs locally on `claude-sonnet-5`, the same version, and there is nothing
+    for the person to decide. Never the family name alone: Claude Code picks
+    the version behind it, and its update of 2026-12-21 moved every local run
+    to another model than the platform agent's (Dan 2026-12-29).
     The caller asks only when this returns None — see `model_decision`.
     """
     pm = (platform_model or "").lower()
-    for alias in LOCAL_MODELS:
-        if alias in pm:
-            return alias, None
+    exact = _local_run().exact_model(pm)
+    if exact:
+        return exact, None
     if not pm:
         return None, "the agent declares no model — pick the Claude model to run locally"
     if "anthropic" in pm:
@@ -352,7 +364,7 @@ def delegates_manifest(helpers: List[Dict[str, Any]], workflows: List[Dict[str, 
             "kind": "subagent", "name": h.get("name") or h["id"], "offered": h["id"] in offered_ids,
             "modelName": names.get(h["id"], h["id"]),
             "description": _subagent_tool_description(h), "system": spec["system"],
-            "model": spec["model"], "external": spec["external"],
+            "model": spec["model"], "effort": spec.get("effort"), "external": spec["external"],
         }
     for w in offered_w:
         members = [m for m in (w.get("memberIds") or []) if m in members_by_id]
@@ -753,8 +765,9 @@ def materialize(args: argparse.Namespace) -> int:
     agent_dir = Path(args.dir).resolve()
     pull_dir = agent_dir / doc.PULL_DIR
     slug = args.slug
-    if args.model not in LOCAL_MODELS:
-        raise SystemExit("--model must be one of {} (got {!r})".format(", ".join(LOCAL_MODELS), args.model))
+    if args.model not in LOCAL_MODELS and _local_run().exact_model(args.model) != args.model:
+        raise SystemExit("--model must be one of {}, or an exact Claude model id (got {!r})".format(
+            ", ".join(LOCAL_MODELS), args.model))
 
     draft_raw = _load_optional(doc, pull_dir / "draft.json")
     if not isinstance(draft_raw, dict) or not isinstance(draft_raw.get("agent"), dict):
@@ -789,6 +802,8 @@ def materialize(args: argparse.Namespace) -> int:
     doc.dump_json(agent_dir / "config.json", config)
     if not platform_model:
         platform_model = str(((config.get("agents") or {}).get("defaults") or {}).get("model") or "")
+    # The platform's exact version; another family stays the person's own choice.
+    args.model = _local_run().resolve_model(args.model, platform_model)
 
     skills = fill_live_files(_skills_of(document, skills_raw), _live_file_texts(skills_raw), has_draft, doc)
     skill_ids = doc.write_skills(agent_dir, skills)
@@ -841,6 +856,10 @@ def materialize(args: argparse.Namespace) -> int:
     if channel and channel not in offer.CHANNEL_TYPES:
         raise SystemExit("--channel must be one of {} (got {!r})".format(", ".join(offer.CHANNEL_TYPES), channel))
     warnings: List[str] = []
+    if not _local_run().is_exact(args.model):
+        warnings.append(
+            "The agent runs on {} on Soleon and this local copy on Claude Code's own {} model: its results do not "
+            "show what the agent does on Soleon.".format(platform_model or "an unknown model", args.model))
     if channel and platform.get("promptChannel") is False:
         warnings.append(
             "The server cannot build the prompt for the {} channel yet (get_agent_system_prompt takes no channel), "
@@ -939,7 +958,7 @@ def materialize(args: argparse.Namespace) -> int:
         p = agents_dir / "{}.md".format(h_name)
         p.write_text(h_fm + h_body, encoding="utf-8")
         helper_paths.append(p)
-        helper_specs[h["id"]] = {"system": h_body, "model": h_model, "external": ext}
+        helper_specs[h["id"]] = {"system": h_body, "model": h_model, "effort": h_effort, "external": ext}
     workflow_paths = []
     workflow_prompts: Dict[str, str] = {}
     for w in workflows:
@@ -968,6 +987,8 @@ def materialize(args: argparse.Namespace) -> int:
         "pulledAt": pulled_at,
         "model": args.model,
         "platformModel": platform_model or None,
+        # The thinking level; the agent's helpers run at it too, as on the platform.
+        "effort": effort,
         "serverUrl": args.server_url,
         "namespace": namespace,
         "pluginRoot": str(plugin_root),
@@ -1324,7 +1345,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     m.add_argument("--slug", required=True)
     m.add_argument("--dir", required=True)
     m.add_argument("--server-url", required=True)
-    m.add_argument("--model", required=True, choices=LOCAL_MODELS)
+    m.add_argument("--model", required=True,
+                   help="a family ({}): the agent's own family runs on the platform's exact version; or an exact "
+                        "Claude model id".format(", ".join(LOCAL_MODELS)))
     m.add_argument("--agents-dir", default=None,
                    help="where the subagent files go (default ~/.claude/agents — user scope, see materialize())")
     m.add_argument("--plugin-root", default=None)

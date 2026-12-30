@@ -27,6 +27,8 @@ import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import soleon_local_run
+
 #: The platform's fan-out per effort stop (effort.py STOPS / _TOOL_FANOUT_LIMIT).
 FANOUT = {"swift": 2, "balanced": 4, "thorough": 6, "exhaustive": 8}
 DEFAULT_FANOUT = FANOUT["balanced"]  # effort.py: default and ceiling "balanced"
@@ -37,21 +39,16 @@ FILE_PATH_TOOLS = FILE_WRITE_TOOLS | {"read_file"}
 
 
 def fanout_of(agent_dir: Optional[str]) -> int:
-    """The agent's fan-out: its config's `loop.effort` default stop (capped by
-    its ceiling, as the platform resolves it), else balanced."""
-    stops = list(FANOUT)
+    """The agent's fan-out: its own `loop.dimensions.fanout` setting, else its
+    effort's default stop (capped by its ceiling, as the platform resolves
+    both), else balanced. Reading only the effort held a Swift agent set to
+    `widest` to 2 calls at once locally, 8 on Soleon (Dan 2026-12-29)."""
     try:
         with open(os.path.join(agent_dir or "", "config.json"), "r", encoding="utf-8") as fh:
-            effort = ((json.load(fh) or {}).get("loop") or {}).get("effort") or {}
+            loop = (json.load(fh) or {}).get("loop") or {}
     except (OSError, ValueError, AttributeError):
         return DEFAULT_FANOUT
-    if not isinstance(effort, dict):
-        return DEFAULT_FANOUT
-    level = effort.get("default") if effort.get("default") in FANOUT else "balanced"
-    ceiling = effort.get("ceiling") if effort.get("ceiling") in FANOUT else None
-    if ceiling and stops.index(level) > stops.index(ceiling):
-        level = ceiling
-    return FANOUT[level]
+    return FANOUT[soleon_local_run.fanout_stop(loop)]
 
 
 def file_path_of(name: str, arguments: Any) -> Optional[str]:
@@ -104,6 +101,8 @@ class ParallelCalls:
         self._last_write: Dict[str, threading.Event] = {}
         self._log = log
         self._threads: list = []
+        #: Set in a helper's servers only: its step limit (soleon_local_run.StepLimit).
+        self._steps = soleon_local_run.StepLimit.from_env()
 
     def submit(self, msg: Dict[str, Any], handle: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]) -> None:
         params = msg.get("params") or {}
@@ -129,7 +128,10 @@ class ParallelCalls:
             with self._places:
                 _thread.place = self._places
                 try:
-                    resp = handle(msg)
+                    refused = self._steps.refusal() if self._steps else None
+                    resp = {"jsonrpc": "2.0", "id": msg.get("id"), "result": refused} if refused else handle(msg)
+                    if self._steps and not refused and resp and "result" in resp:
+                        resp = dict(resp, result=self._steps.close(resp["result"]))
                 finally:
                     _thread.place = None
         except Exception as exc:  # noqa: BLE001 — one bad call must not kill the server

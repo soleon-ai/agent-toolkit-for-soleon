@@ -8,6 +8,7 @@ hook holds the answer while a call is open; nothing outlives the server.
 """
 from __future__ import annotations
 
+import io
 import json
 import sys
 import threading
@@ -35,11 +36,25 @@ class _Proc:
         self.gate, self.killed, self.returncode = gate, False, None
         started.append(self)
 
-    def communicate(self, timeout=None):
+    def wait(self, timeout=None):
         deadline = time.monotonic() + (timeout or 30)
         while not self.gate.is_set() and not self.killed and time.monotonic() < deadline:
             time.sleep(0.01)
         self.returncode = -9 if self.killed else 0
+        return self.returncode
+
+    @property
+    def stdout(self):
+        self.wait()
+        if not self.killed:
+            yield RESULT + "\n"
+
+    @property
+    def stderr(self):
+        return io.StringIO("")
+
+    def communicate(self, timeout=None):
+        self.wait(timeout)
         return ("" if self.killed else RESULT), ""
 
     def kill(self):
