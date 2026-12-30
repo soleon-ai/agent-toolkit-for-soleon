@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import soleon_local_run  # noqa: E402
 import soleon_parallel  # noqa: E402
 
 PROTOCOL_VERSION = "2025-03-26"
@@ -610,11 +611,17 @@ class PlatformWorkspace:
     there first and fall back to the snapshot (memory, files from the person's
     own conversations) only when Soleon has no such file; writes and edits land
     on Soleon first, then are mirrored into the snapshot. Paths under a
-    read-only root (the pulled skills) never leave this machine."""
+    read-only root (the pulled skills) never leave this machine.
 
-    def __init__(self, ws: Workspace, server):
+    `own_folder`: the run serves one of an app's end users (SOLEON_USER), who
+    has a folder of its own on Soleon. The snapshot is the person's own draft
+    folder, so nothing is read from it or written to it: a file that is not in
+    the end user's folder is not there, as on the platform."""
+
+    def __init__(self, ws: Workspace, server, own_folder: bool = False):
         self.ws = ws
         self.server = server  # an AgentToolsServer publishing the four platform file tools
+        self.own_folder = own_folder
 
     def _platform_path(self, raw: Any) -> Optional[str]:
         """The workspace-relative path Soleon resolves, or None when `raw` is
@@ -644,6 +651,8 @@ class PlatformWorkspace:
         if rel is None:
             return _local_result(self.ws, name, arguments)
         out = self._platform(name, arguments, rel)
+        if self.own_folder:
+            return out
         failed = bool(out.get("isError")) or _result_text(out).startswith("Error")
         if name in ("read_file", "list_dir"):
             if not failed:
@@ -815,7 +824,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     tools = list(READ_ONLY_TOOLS) if args.read_only else None
     platform = None
     if args.slug and args.server_url:
-        platform = PlatformWorkspace(ws, _platform_file_tools(args))
+        platform = PlatformWorkspace(ws, _platform_file_tools(args),
+                                     own_folder=soleon_local_run.user_from_env() is not None)
     _log("serving {} (config: {}; readable: {}; {})".format(
         ws.root, ws.config_dir or "-", ", ".join(str(d) for d in ws.readable) or "-",
         "Soleon's workspace first via " + args.server_url if platform else "local snapshot only"))
@@ -846,7 +856,7 @@ def _platform_file_tools(args: Any):
     # without the agent's folder this server never knew that Soleon takes it, and every write of a local
     # run was flagged "Unrequested changes" (2026-12-12, flyer-builder: 35 of 35 writes). Its writes go
     # by themselves whenever the agent-tools server's broker cannot be reached.
-    server.request_support = tools_mcp.RequestSupport(agent_dir, client)
+    server.call_support = tools_mcp.CallSupport(agent_dir, client)
     if not args.turn:
         # The agent's own file server: its platform calls join the agent-tools server's batch through the
         # session's broker, so a step that writes a note and fetches a page is one request (soleon_parallel.py).

@@ -27,7 +27,10 @@ written, as on Soleon, where the setting decides on every channel (a
 platform that predates the setting names none, and every call gets a line
 there, as before). The files
 are the ones the platform says the call saved that the setting shows
-(`savedFiles` on its reply, each with a short download link). Nothing runs on
+(`savedFiles` on its reply, each with a short download link). A step the
+call's tool makes itself (a page a script opens) gets its own line while the
+call still runs, in the platform's words, as on Soleon (`Feed.add_steps`); a
+file such a step already showed is not on the call's line again. Nothing runs on
 the agent's path: the reply goes back to the agent at once and a background
 thread writes the feed. Without SOLEON_ACTIVITY nothing is written: the
 variable names where the app reads the feed, and may narrow the file types.
@@ -309,10 +312,12 @@ def _download(url: str, target: Path, limit: int, opener: Optional[Callable[[str
 def build_entry(s: Dict[str, Any], *, seq: int, platform_name: str, entry: Optional[Dict[str, Any]],
                 saved: List[Dict[str, Any]], turn: str, at: float,
                 opener: Optional[Callable[[str], Any]] = None,
-                args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                args: Optional[Dict[str, Any]] = None,
+                step: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """One feed line: the call's label and the files it saved that the run
     asked for, each saved next to the feed (`local_path`), or named without
-    one when over the limit or not fetchable."""
+    one when over the limit or not fetchable. `step`: the line is a step the
+    platform described (`live_steps`), under its own id, label and detail."""
     feed = Path(s["feed"])
     folder = feed.parent / "{}-files".format(feed.stem) / "{:04d}".format(seq)
     files = []
@@ -331,10 +336,11 @@ def build_entry(s: Dict[str, Any], *, seq: int, platform_name: str, entry: Optio
         files.append(item)
         if len(files) >= MAX_FILES_PER_ENTRY:
             break
-    key = "{}#{}#{}".format(turn, seq, platform_name)
+    key = "{}#{}#{}".format(turn, step["id"] if step else seq, platform_name)
     line = {"id": "act_" + hashlib.sha256(key.encode()).hexdigest()[:24], "created_at": float(at),
-            "label": label_for(platform_name, entry), "tool": platform_name, "files": files}
-    detail = detail_for(platform_name, args or {})
+            "label": str(step.get("label") or "Working\u2026") if step else label_for(platform_name, entry),
+            "tool": platform_name, "files": files}
+    detail = step.get("detail") if step else detail_for(platform_name, args or {})
     if detail:
         line["detail"] = detail
     return line
@@ -348,14 +354,33 @@ class Feed:
         self.opener = opener
         self._q: "queue.Queue[Optional[tuple]]" = queue.Queue()
         self._seq = 0
+        self._shown: set = set()  # the platform's steps already on the feed, by id
         self._lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
 
     def add(self, platform_name: str, entry: Optional[Dict[str, Any]], saved: List[Dict[str, Any]],
             turn: str, args: Optional[Dict[str, Any]] = None) -> None:
         with self._lock:
+            new = [f for f in saved or [] if not (isinstance(f, dict) and f.get("liveStep") in self._shown)]
+        self._put(platform_name, entry, new, turn, time.time(), dict(args or {}), None)
+
+    def add_steps(self, steps: List[Dict[str, Any]], turn: str) -> None:
+        """The steps a running call's tool has finished (`live_steps` on its answer: `{id, tool, label, detail?,
+        savedFiles?}`), each written once."""
+        for step in steps or []:
+            sid = str(step.get("id") or "") if isinstance(step, dict) else ""
+            with self._lock:
+                if not sid or sid in self._shown:
+                    continue
+                self._shown.add(sid)
+            stamp = sid.split("#", 1)[0]
+            self._put(str(step.get("tool") or ""), None, list(step.get("savedFiles") or []), turn,
+                      int(stamp) / 1000.0 if stamp.isdigit() else time.time(), {}, dict(step, id=sid))
+
+    def _put(self, *item: Any) -> None:
+        with self._lock:
             self._seq += 1
-            self._q.put((self._seq, platform_name, entry, list(saved or []), turn, time.time(), dict(args or {})))
+            self._q.put((self._seq,) + item)
             if self._thread is None or not self._thread.is_alive():
                 # Not a daemon: the last entries are written before the process ends.
                 self._thread = threading.Thread(target=self._run, name="soleon-activity", daemon=False)
@@ -369,10 +394,10 @@ class Feed:
                 return
             if item is None:
                 return
-            seq, name, entry, saved, turn, at, args = item
+            seq, name, entry, saved, turn, at, args, step = item
             try:
                 line = build_entry(self.spec, seq=seq, platform_name=name, entry=entry, saved=saved,
-                                   turn=turn, at=at, opener=self.opener, args=args)
+                                   turn=turn, at=at, opener=self.opener, args=args, step=step)
                 feed = Path(self.spec["feed"])
                 feed.parent.mkdir(parents=True, exist_ok=True)
                 with open(str(feed), "a", encoding="utf-8") as fh:

@@ -146,11 +146,16 @@ def _turn_file(agent_dir, request="Make a summer flyer for Lyon"):
         {"turn": "t1", "startedAt": time.time(), "source": "hook", "request": request}), encoding="utf-8")
 
 
+def _takes(tools, *arguments):
+    return {t: list(arguments or ("request",)) for t in tools}
+
+
 def _server(tmp_path, takes, client=None):
     agent_dir = tmp_path / "agent"
     (agent_dir / ".pull").mkdir(parents=True)
     (agent_dir / ".pull" / "platform.json").write_text(json.dumps(
-        {"promptChannel": True, "turnStart": True, "callRequest": takes, "callRequestCheckedAt": time.time()}),
+        {"promptChannel": True, "turnStart": True, "callArgumentsCheckedAt": time.time(),
+         "callArguments": takes if isinstance(takes, dict) else _takes(takes)}),
         encoding="utf-8")
     _turn_file(agent_dir)
     client = client or _Client()
@@ -218,17 +223,18 @@ def test_support_is_read_from_the_server_once_and_recorded(tmp_path):
     client = _Client(tools=[{"name": "call_agent_tool", "inputSchema": TAKES_REQUEST},
                             {"name": "call_agent_tools", "inputSchema": PLAIN},
                             {"name": "get_agent", "inputSchema": TAKES_REQUEST}])
-    support = shim.RequestSupport(str(agent_dir), client)
+    support = shim.CallSupport(str(agent_dir), client)
     deadline = time.time() + 5
     while not support.takes("call_agent_tool") and time.time() < deadline:
         time.sleep(0.02)
     assert support.takes("call_agent_tool") and not support.takes("call_agent_tools")
     record = json.loads((agent_dir / ".pull" / "platform.json").read_text(encoding="utf-8"))
-    assert record["callRequest"] == ["call_agent_tool"] and record["callRequestCheckedAt"] > 0
+    assert "request" in record["callArguments"]["call_agent_tool"] and record["callArgumentsCheckedAt"] > 0
+    assert set(record["callArguments"]) == {"call_agent_tool", "call_agent_tools"}
     # The next run reads the record and asks nothing.
     quiet = _Client()
     quiet.list_tools = lambda: pytest.fail("read again within the TTL")
-    assert shim.RequestSupport(str(agent_dir), quiet).takes("call_agent_tool")
+    assert shim.CallSupport(str(agent_dir), quiet).takes("call_agent_tool")
 
 
 def _platform_files_server(tmp_path, turn=None):
@@ -239,7 +245,8 @@ def _platform_files_server(tmp_path, turn=None):
     (agent_dir / "workspace").mkdir(parents=True)
     (agent_dir / ".pull").mkdir()
     (agent_dir / ".pull" / "platform.json").write_text(json.dumps(
-        {"callRequest": list(shim.REQUEST_TOOLS), "callRequestCheckedAt": time.time()}), encoding="utf-8")
+        {"callArguments": _takes(shim.CALL_TOOLS, "request", "user"), "callArgumentsCheckedAt": time.time()}),
+        encoding="utf-8")
     _turn_file(agent_dir)
     args = argparse.Namespace(root=str(agent_dir / "workspace"), slug=SLUG, server_url="https://x/mcp",
                               credentials=str(tmp_path / "none.json"), app_env="dev", turn=turn)
@@ -293,6 +300,6 @@ def test_unknown_support_sends_no_request_and_never_waits(tmp_path):
             gate.wait(5)
             return [{"name": "call_agent_tool", "inputSchema": TAKES_REQUEST}]
 
-    support = shim.RequestSupport(str(agent_dir), Slow())
+    support = shim.CallSupport(str(agent_dir), Slow())
     assert not support.takes("call_agent_tool")  # not known yet: the call goes without it, at once
     gate.set()

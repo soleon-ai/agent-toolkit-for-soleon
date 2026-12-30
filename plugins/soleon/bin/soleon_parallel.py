@@ -285,7 +285,7 @@ class PlatformBatcher:
 
     @staticmethod
     def _key(call: Dict[str, Any]) -> tuple:
-        return tuple(call.get(k) for k in ("slug", "app_env", "conversation", "turn"))
+        return tuple(call.get(k) for k in ("slug", "app_env", "conversation", "turn", "user"))
 
     def run(self, call: Dict[str, Any]) -> Any:
         _trace("arrive", [call])

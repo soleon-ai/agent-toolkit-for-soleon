@@ -44,6 +44,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import soleon_local_run  # noqa: E402
+
 STATE_FILE = ".local-progress.json"        # the worker's own state (and `finish`'s)
 HANDED_FILE = ".local-handed.jsonl"        # files the agent handed over (the tool server appends)
 READY_FILE = ".local-progress-ready.jsonl"  # messages ready to show (the worker appends, the hook takes)
@@ -309,7 +311,7 @@ def load_records(path: Optional[str]) -> List[Dict[str, Any]]:
                     rec = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(rec, dict) and isinstance(rec.get("message"), dict):
+                if soleon_local_run.is_message(rec):
                     records.append(rec)
     except OSError:
         pass
@@ -678,7 +680,8 @@ def work(job: Dict[str, Any], client_factory=None, now: Optional[Callable[[], fl
             return "nothing_new"
         covers = check.pop("_covers")
         envelope = client.call_tool("check_agent_progress", dict(
-            check, slug=job["slug"], app_env="dev", conversation=job["conversation"], turn=job["turn"], wait=False))
+            check, slug=job["slug"], app_env="dev", conversation=job["conversation"], turn=job["turn"], wait=False,
+            **soleon_local_run.user_argument()))
         status, result = _result_of(envelope)
         state["covered"] = (state["covered"] + covers)[-2000:]
         state["stepsSoFar"] = check["steps_so_far"]
@@ -756,7 +759,8 @@ def finish(agent_dir: Path, turn_id: str, conversation: str, slug: str, server_u
             try:
                 client = client or (client_factory or SoleonMcpClient)(server_url)
                 envelope = client.call_tool("check_agent_progress", {
-                    "slug": slug, "app_env": "dev", "conversation": conversation, "turn": turn_id, "final": True})
+                    "slug": slug, "app_env": "dev", "conversation": conversation, "turn": turn_id, "final": True,
+                    **soleon_local_run.user_argument()})
                 # Bounded like every other wait here: the stop hook that runs this is killed at 120 s, and
                 # then the turn is never recorded and the app waits the whole 120 s for the answer the agent
                 # already gave (flyer-builder, 2026-12-07: the final check stayed pending and two Carhartt

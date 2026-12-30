@@ -772,6 +772,7 @@ def await_control(
     sleep: Optional[Callable[[float], None]] = None,
     on_wait: Optional[Callable[[Dict[str, Any]], None]] = None,
     answer_models: Optional[Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]] = None,
+    on_steps: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
 ) -> Dict[str, Any]:
     """Follow a `{state: pending, call_id}` envelope until it is `done` or
     `error`, polling `get_agent_tool_result`. Never gives up — a cold container
@@ -782,8 +783,29 @@ def await_control(
     model for a local caller. `answer_models` answers them (headless Claude
     Code, `soleon_local_model.py`) and the answers ride the next poll. Without
     it each one is answered with an error, so the run fails at once instead
-    of waiting out its timeout."""
+    of waiting out its timeout.
+
+    `on_steps` (a call sent with `live_steps`) gets the steps the call's tool
+    has finished so far, each once and in order, as soon as the platform has
+    them: every poll names the last one it holds."""
     do_sleep = sleep or client._sleep
+    after = ["0"]
+
+    def take(answer: Any) -> bool:
+        steps = answer.get("live_steps") if isinstance(answer, dict) and on_steps is not None else None
+        if not isinstance(steps, list) or not steps:
+            return False
+        after[0] = str((steps[-1] or {}).get("id") or after[0])
+        on_steps(steps)
+        return True
+
+    def poll(**more: Any) -> Dict[str, Any]:
+        args = {"slug": slug, "app_env": app_env, "call_id": envelope["call_id"], **more}
+        if on_steps is not None:
+            args["steps_after"] = after[0]
+        return client.call_tool("get_agent_tool_result", args)
+
+    more_coming = take(envelope)
     while isinstance(envelope, dict) and envelope.get("state") == "pending":
         requests = envelope.get("model_requests") or []
         if requests:
@@ -794,24 +816,25 @@ def await_control(
             # batch of code runs (call_agent_tools) can wait on more. Every
             # chunk goes before the next poll is read, so an answer already
             # sent is never asked of the local model again.
-            call_id = envelope["call_id"]
             for i in range(0, max(1, len(answers)), MODEL_ANSWERS_MAX):
-                sent = {"slug": slug, "app_env": app_env, "call_id": call_id,
-                        "model_answers": answers[i:i + MODEL_ANSWERS_MAX]}
+                sent = answers[i:i + MODEL_ANSWERS_MAX]
                 try:
-                    envelope = client.call_tool("get_agent_tool_result", sent)
+                    answer = poll(model_answers=sent)
                 except TransportError:
                     # The answers cost local model time: send them once more
                     # before giving up (an already-stored answer counts as stale).
                     do_sleep(interval_s)
-                    envelope = client.call_tool("get_agent_tool_result", sent)
+                    answer = poll(model_answers=sent)
+                more_coming = take(answer)
+                # A later chunk still needs the call's id, which an answer in error may not carry.
+                envelope = dict(answer, call_id=envelope["call_id"]) if isinstance(answer, dict) else answer
             continue
         if on_wait:
             on_wait(envelope)
-        do_sleep(interval_s)
-        envelope = client.call_tool("get_agent_tool_result", {
-            "slug": slug, "app_env": app_env, "call_id": envelope["call_id"],
-        })
+        if not more_coming:  # an answer that brought steps came early: ask for the next ones at once
+            do_sleep(interval_s)
+        envelope = poll()
+        more_coming = take(envelope)
     return resolve_stored_result(client, envelope)
 
 

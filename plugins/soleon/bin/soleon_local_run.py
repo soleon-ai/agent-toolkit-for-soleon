@@ -106,6 +106,13 @@ def expected_model(agent_dir: Path, agent_type: Any = None) -> Optional[str]:
     return model if is_exact(model) else None
 
 
+def is_message(rec: Any) -> bool:
+    """A transcript line that is a message of the conversation. Claude Code also keeps copies of what it sent
+    (`api-request-blob`, each with a `message` of its own): read as messages, every step of a run counted twice."""
+    return (isinstance(rec, dict) and isinstance(rec.get("message"), dict)
+            and rec.get("type", rec["message"].get("role")) in ("user", "assistant"))
+
+
 def models_since_the_request(records: Iterable[Any]) -> List[str]:
     """The model of each answer since the newest request in a run's transcript
     records. A continued conversation keeps its earlier answers, and those may
@@ -113,7 +120,7 @@ def models_since_the_request(records: Iterable[Any]) -> List[str]:
     out: List[str] = []
     for rec in records:
         message = rec.get("message") if isinstance(rec, dict) else None
-        if not isinstance(message, dict):
+        if not isinstance(message, dict) or rec.get("isMeta"):  # a held reply's note is not a request
             continue
         if rec.get("type") == "assistant" and message.get("model"):
             out.append(str(message["model"]))
@@ -176,6 +183,22 @@ CONVERSATION_ENV = "SOLEON_CONVERSATION"
 def conversation_from_env(env: Optional[Dict[str, str]] = None) -> Optional[str]:
     value = str((os.environ if env is None else env).get(CONVERSATION_ENV) or "").strip()
     return value if re.match(r"^[0-9a-f]{24}$", value) else None
+
+
+#: The end user an app's run serves, as `user` is on an API request: on Soleon each end user has an empty
+#: workspace of its own. Every local run of a person's agents shared ONE, so a flyer run started among the files
+#: of 200 earlier flyers (Dan 2026-12-29). Named here, the run works in that end user's own folder on Soleon.
+USER_ENV = "SOLEON_USER"
+
+
+def user_from_env(env: Optional[Dict[str, str]] = None) -> Optional[str]:
+    return str((os.environ if env is None else env).get(USER_ENV) or "").strip() or None
+
+
+def user_argument(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """`{"user": ...}` for a platform call of this run, or {}: the person's own draft folder."""
+    user = user_from_env(env)
+    return {"user": user} if user else {}
 
 
 # ---------------------------------------------------------------------------

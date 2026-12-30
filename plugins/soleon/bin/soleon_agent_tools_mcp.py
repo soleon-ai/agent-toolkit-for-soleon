@@ -66,7 +66,7 @@ from soleon_mcp_client import (  # noqa: E402
 )
 
 PROTOCOL_VERSION = "2025-03-26"
-SERVER_INFO = {"name": "soleon-agent-tools", "version": "0.4.16"}
+SERVER_INFO = {"name": "soleon-agent-tools", "version": "0.4.17"}
 APPROVAL_NOTE = "Requires human approval: ask the person first, then call with approved=true."
 
 
@@ -555,33 +555,35 @@ def _read_json_file(path: Optional[str]) -> Any:
 
 #: soleon_turn_hooks.REQUEST_ARG_MAX: the request a platform tool call carries, at most this long.
 REQUEST_ARG_MAX = 12_000
-#: The platform tools a local call goes through; each takes `request` once the server lists it.
-REQUEST_TOOLS = ("call_agent_tool", "call_agent_tools", "call_approved_agent_tool")
-#: How long a recorded answer to "which of them take `request`" stands before it is read again.
-REQUEST_SUPPORT_TTL_S = 6 * 3600.0
+#: The platform tools a local call goes through, and the one its result is read with.
+CALL_TOOLS = ("call_agent_tool", "call_agent_tools", "call_approved_agent_tool")
+RESULT_TOOL = "get_agent_tool_result"
+#: How long a recorded answer to "which arguments do they take" stands before it is read again.
+CALL_SUPPORT_TTL_S = 6 * 3600.0
 
 
-class RequestSupport:
-    """Which platform call tools take the person's `request` (the server lists
-    it in their input schema). Without it the platform sees no request, and
-    every write of a local run was flagged "Unrequested changes" (2026-12-12).
-    A server that does not list it is never sent it.
+class CallSupport:
+    """Which arguments the platform's call tools take, as the server lists
+    them in their input schemas: the person's `request` (without it every write
+    of a local run was flagged "Unrequested changes", 2026-12-12), the end
+    `user` the run serves, and `live_steps`. An argument a server does not list
+    is never sent to it.
 
-    Read from the pull's record (`.pull/platform.json` `callRequest`), and
-    when that is missing or older than REQUEST_SUPPORT_TTL_S, from the
-    server's tool list on a background thread, recorded for the next run: the
-    calls made before it answers go without the request, never wait."""
+    Read from the pull's record (`.pull/platform.json` `callArguments`), and
+    when that is missing or older than CALL_SUPPORT_TTL_S, from the server's
+    tool list on a background thread, recorded for the next run: the calls made
+    before it answers go without `request` and `live_steps`, never wait."""
 
     def __init__(self, agent_dir: Optional[str], client: Any, now=None):
         self._path = os.path.join(agent_dir, ".pull", "platform.json") if agent_dir else None
         self._now = now or time.time
-        self._tools: Optional[List[str]] = None
+        self._tools: Optional[Dict[str, List[str]]] = None
         record = self._load()
-        if isinstance(record.get("callRequest"), list) and \
-                self._now() - float(record.get("callRequestCheckedAt") or 0) < REQUEST_SUPPORT_TTL_S:
-            self._tools = [str(t) for t in record["callRequest"]]
+        if isinstance(record.get("callArguments"), dict) and \
+                self._now() - float(record.get("callArgumentsCheckedAt") or 0) < CALL_SUPPORT_TTL_S:
+            self._tools = record["callArguments"]
         elif client is not None and hasattr(client, "list_tools") and self._path:
-            threading.Thread(target=self._read, args=(client,), daemon=True, name="soleon-request-support").start()
+            threading.Thread(target=self._read, args=(client,), daemon=True, name="soleon-call-support").start()
 
     def _load(self) -> Dict[str, Any]:
         if not self._path:
@@ -596,34 +598,43 @@ class RequestSupport:
     def _read(self, client: Any) -> None:
         try:
             tools = client.list_tools()
-        except Exception as exc:  # noqa: BLE001 — unknown support only means no request is sent
-            _log("could not read which call tools take the request ({}); sending none".format(type(exc).__name__))
+        except Exception as exc:  # noqa: BLE001 — unknown support only means the optional arguments stay out
+            _log("could not read which arguments the call tools take ({}); sending none of the optional ones".format(
+                type(exc).__name__))
             return
-        found = request_tools_of(tools)
+        found = call_arguments_of(tools)
         record = self._load()
-        record["callRequest"] = found
-        record["callRequestCheckedAt"] = self._now()
+        record["callArguments"] = found
+        record["callArgumentsCheckedAt"] = self._now()
         try:
             os.makedirs(os.path.dirname(self._path), exist_ok=True)
             _write_json_atomic(self._path, record)
         except OSError as exc:
-            _log("could not record which call tools take the request: {}".format(exc))
+            _log("could not record which arguments the call tools take: {}".format(exc))
         self._tools = found
 
-    def takes(self, tool: str) -> bool:
-        return bool(self._tools) and tool in self._tools
+    def takes(self, tool: str, argument: str = "request") -> bool:
+        return bool(self._tools) and argument in (self._tools.get(tool) or ())
+
+    def refuses(self, tool: str, argument: str) -> bool:
+        """The server is known not to take it (not merely not read yet)."""
+        return self._tools is not None and tool in self._tools and argument not in (self._tools.get(tool) or ())
 
 
-def request_tools_of(tools: List[Dict[str, Any]]) -> List[str]:
-    """The REQUEST_TOOLS whose listed input schema has a `request` property."""
-    out = []
+def call_arguments_of(tools: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """The arguments the call tools and RESULT_TOOL list in their input schemas."""
+    out: Dict[str, List[str]] = {}
     for t in tools or []:
-        if not isinstance(t, dict) or t.get("name") not in REQUEST_TOOLS:
+        if not isinstance(t, dict) or t.get("name") not in CALL_TOOLS + (RESULT_TOOL,):
             continue
         schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
-        if isinstance(schema.get("properties"), dict) and "request" in schema["properties"]:
-            out.append(str(t["name"]))
-    return sorted(out)
+        out[str(t["name"])] = sorted(schema["properties"]) if isinstance(schema.get("properties"), dict) else []
+    return out
+
+
+#: A run told to work in an end user's own folder, on a server that has none: the calls would land in the shared one.
+NO_USER_FOLDERS = ("This run is for one of an app's end users ({}), and this Soleon does not keep a folder per end "
+                   "user for local runs yet, so the call was not made. Update Soleon, or start the run without {}.")
 
 
 def local_worker_of(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1605,39 +1616,55 @@ class AgentToolsServer:
         #: The step's platform calls go to Soleon as one request, which runs
         #: them together in one turn (soleon_parallel.PlatformBatcher).
         self._batcher = soleon_parallel.PlatformBatcher(self._send_one, self._send_batch, log=_log)
-        #: Which platform call tools take the person's request (RequestSupport).
-        self.request_support = RequestSupport(agent_dir, client)
+        #: Which arguments the platform's call tools take (CallSupport).
+        self.call_support = CallSupport(agent_dir, client)
         soleon_parallel.register_errors(MissingTokenError, AuthError, ToolError, TransportError)
 
-    def _follow(self, envelope: Any, what: str) -> Any:
-        """A platform answer followed to its end (pending -> done / error)."""
+    def _show_steps(self, steps: List[Dict[str, Any]]) -> None:
+        """The steps a running call's tool has finished, on the app's feed. Never fails the call."""
+        import soleon_activity
+        try:
+            feed = soleon_activity.current()
+            if feed is not None:
+                feed.add_steps(steps, self.turn.current() or "")
+        except Exception as exc:  # noqa: BLE001 — the feed is best effort; the call goes on
+            _log("live steps not written: {}".format(exc))
+
+    def _follow(self, envelope: Any, what: str, live: bool = False) -> Any:
+        """A platform answer followed to its end (pending -> done / error);
+        `live`: it was sent with `live_steps`."""
         return await_control(
             self.client, self.slug, envelope, app_env=self.app_env,
             interval_s=self.poll_interval_s,
             on_wait=lambda env: _log("{} still running on the platform (call_id {})".format(
                 what, env.get("call_id"))),
             answer_models=self.local_model.answer if self.local_model is not None else None,
+            on_steps=self._show_steps if live else None,
         )
 
     def _wire(self, tool: str, call: Dict[str, Any]) -> Dict[str, Any]:
-        """The call as `tool` takes it: the turn's request (`_request`) goes as `request` only when the
-        server lists it for that tool."""
-        wire = {k: v for k, v in call.items() if k != "_request"}
-        if call.get("_request") and self.request_support.takes(tool):
+        """The call as `tool` takes it: the turn's request (`_request`) goes as `request`, and the app's wish to
+        see the call's own steps (`_live`) as `live_steps`, only when the server lists them for that tool."""
+        wire = {k: v for k, v in call.items() if not k.startswith("_")}
+        if call.get("_request") and self.call_support.takes(tool):
             wire["request"] = call["_request"]
+        if call.get("_live") and self.call_support.takes(tool, "live_steps") \
+                and self.call_support.takes(RESULT_TOOL, "steps_after"):
+            wire["live_steps"] = True
         return wire
 
+    def _send(self, tool: str, call: Dict[str, Any], what: str) -> Any:
+        wire = self._wire(tool, call)
+        return self._follow(self.client.call_tool(tool, wire), what, live=bool(wire.get("live_steps")))
+
     def _send_one(self, call: Dict[str, Any]) -> Any:
-        return self._follow(self.client.call_tool("call_agent_tool", self._wire("call_agent_tool", call)),
-                            str(call.get("name")))
+        return self._send("call_agent_tool", call, str(call.get("name")))
 
     def _send_batch(self, calls: List[Dict[str, Any]]) -> Any:
-        first = calls[0]
-        body = {"slug": first["slug"], "app_env": first["app_env"],
-                "calls": [{"name": c["name"], "args": c["args"]} for c in calls],
-                "conversation": first.get("conversation"), "turn": first.get("turn")}
-        if first.get("_request") and self.request_support.takes("call_agent_tools"):
-            body["request"] = first["_request"]
+        # What the calls share (one conversation, turn, end user and request: PlatformBatcher._key) goes once.
+        shared = {k: v for k, v in calls[0].items() if k not in ("name", "args")}
+        body = dict(self._wire("call_agent_tools", shared),
+                    calls=[{"name": c["name"], "args": c["args"]} for c in calls])
         try:
             envelope = self.client.call_tool("call_agent_tools", body)
         except ToolError as exc:
@@ -1648,7 +1675,8 @@ class AgentToolsServer:
         if isinstance(envelope, dict) and envelope.get("state") not in ("pending", "done") and soleon_parallel.batch_refused(
                 json.dumps(envelope, default=str)[:4000]):
             raise soleon_parallel.BatchUnsupported(str(envelope.get("detail") or envelope.get("error"))[:200])
-        envelope = self._follow(envelope, ", ".join(str(c.get("name")) for c in calls))
+        envelope = self._follow(envelope, ", ".join(str(c.get("name")) for c in calls),
+                                live=bool(body.get("live_steps")))
         if isinstance(envelope, dict) and envelope.get("state") == "error" and soleon_parallel.batch_refused(
                 "{} {}".format(envelope.get("error"), envelope.get("detail"))):
             # The agent's container predates the op: the calls go one by one.
@@ -1845,11 +1873,13 @@ class AgentToolsServer:
         # Only the JSON boolean true is an approval: a string such as "false" never is.
         approved = args.pop("approved", False) is True or self.pre_approved
         platform_name = self._platform_name.get(name, name)
-        if platform_name == "attach_file" and self.agent_dir:
+        user = local_run.user_argument()
+        if platform_name == "attach_file" and self.agent_dir and not user:
             # The platform's attach_file reads the PLATFORM copy of the
             # workspace, which does not hold a file this agent wrote locally:
             # a local file is handed over here. Anything else (a file a
-            # platform tool made) goes to the platform as before.
+            # platform tool made) goes to the platform as before. A run for an
+            # app's end user has no local copy: its files are all on Soleon.
             entry = self._by_name.get(platform_name) or {}
             if entry.get("approval") and not approved:
                 return self.render(name, {"state": "error", "error": "approval_required"})
@@ -1883,6 +1913,11 @@ class AgentToolsServer:
         # A platform call normally answers within the wire's ~25 s limit (pending after that). Two local
         # workers went silent inside one web_fetch for 20 minutes with no error (2026-11-02): past
         # SLOW_CALL_DUMP_S every thread's stack goes to stderr, which Claude Code keeps in its MCP log.
+        extraction = extraction_args(self.extraction_path)
+        if user and extraction:
+            user = {}  # a knowledge-base extraction job runs on its own session and folder
+        if user and self.call_support.refuses(APPROVED_TOOL if approved else "call_agent_tool", "user"):
+            return _text_result(NO_USER_FOLDERS.format(user["user"], local_run.USER_ENV), True)
         self._slow_watch(True)
         try:
             call = {
@@ -1890,16 +1925,20 @@ class AgentToolsServer:
                 "name": platform_name, "args": args,
                 "conversation": self.conversation.current(),
                 "turn": self.turn.current(),
-                **extraction_args(self.extraction_path),
+                **user,
+                **extraction,
             }
             request = self.turn.request()
             if request:
                 call["_request"] = request  # sent as `request` where the server takes it (_wire)
+            import soleon_activity
+            if soleon_activity.current() is not None:
+                call["_live"] = True  # an app shows the run's steps as they finish (_show_steps)
             if approved:
                 # AHP-1477 G4: an approved call runs alone on its own tool (scope
                 # agent.approve); call_agent_tool and the call_agent_tools batch
                 # carry no approval and refuse a tool marked "requires approval".
-                envelope = self._follow(self.client.call_tool(APPROVED_TOOL, self._wire(APPROVED_TOOL, call)), name)
+                envelope = self._send(APPROVED_TOOL, call, name)
             else:
                 envelope = self._batcher.run(call)
         except MissingTokenError as exc:

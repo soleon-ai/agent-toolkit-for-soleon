@@ -24,6 +24,11 @@ not routed through the platform) become steps of the turn; the platform-run
 ones are already steps — and sends `record_agent_turn`. The platform then
 shows the turn as: prompt, tool steps, answer.
 
+Before that, `stop` has Soleon run the agent's own check on the reply
+(`check_agent_reply`, soleon_reply_check.py), as a platform turn's reply is
+checked before the person sees it: a reply the check sends back is held with
+the platform's note, and the turn goes on.
+
 A failed record never blocks the session: the reason goes to stderr and to
 the user as a systemMessage (exit 0). Token handling is
 `soleon_mcp_client.py`'s (Claude Code's own OAuth token; never logged).
@@ -50,6 +55,7 @@ from soleon_agent_tools_mcp import (  # noqa: E402
     mint_turn_id,
 )
 import soleon_local_run  # noqa: E402
+import soleon_reply_check  # noqa: E402
 from soleon_mcp_client import (  # noqa: E402
     DEFAULT_SERVER_URL,
     SoleonClientError,
@@ -336,6 +342,40 @@ TURN_START_WAIT_S = 120.0
 
 MISSES_NOTE = ("this local run misses the platform's per-turn [Turn start] note and this turn's own Turn "
                "Controls")
+#: How long the check of a reply may take: the SubagentStop hook also fetches the turn's files and records it.
+REPLY_CHECK_WAIT_S = 60.0
+
+
+def ask_platform(client, slug: str, tool: str, args: Dict[str, Any], wait_s: float
+                 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """`(result, None)` of a platform op that answers a hook, or `(None, why there is none)`. Bounded well inside
+    the hook's own timeout: Claude Code kills a hook that runs over, and then everything else it had to say or do
+    would be lost, with nothing said."""
+    answer: Dict[str, Any] = {}
+
+    def ask() -> None:
+        try:
+            answer["envelope"] = await_control(client, slug, client.call_tool(tool, args),
+                                               app_env=args["app_env"], interval_s=1.0)
+        except SoleonClientError as exc:
+            answer["why"] = ("this server has no {} yet".format(tool) if _server_lacks(client, tool)
+                             else "it failed on the platform ({})".format(exc))
+        except Exception as exc:  # noqa: BLE001 — told to the person, never raised into the hook
+            answer["why"] = "it failed on the platform ({}: {})".format(type(exc).__name__, exc)
+
+    worker = threading.Thread(target=ask, daemon=True, name="soleon-" + tool)
+    worker.start()
+    worker.join(wait_s)
+    if worker.is_alive():
+        return None, "the platform did not answer within {} s".format(int(wait_s))
+    if "why" in answer:
+        return None, answer["why"]
+    envelope = answer.get("envelope")
+    if not isinstance(envelope, dict) or is_platform_error(envelope) or envelope.get("state") != "done" \
+            or not isinstance(envelope.get("result"), dict):
+        return None, "it failed on the platform ({})".format(
+            describe_error(envelope) if isinstance(envelope, dict) else str(envelope))
+    return envelope["result"], None
 
 
 #: The person's request rides each platform tool call of the turn (`request`), at most this long.
@@ -383,48 +423,24 @@ def turn_start_context(agent_dir: Path, hook: Dict[str, Any], turn: str, now: fl
     request, history, cut = request_and_history(agent_dir, hook, now)
     if request is None:
         return fallback, ["Soleon: {}'s request for this run could not be read, so {}.".format(display, MISSES_NOTE)]
+    kept = {"turn": turn, "request": request, "history": history, "channel": pull.get("channel")}
+    soleon_reply_check.open_turn(agent_dir, **kept)
     if info is not None:
         info["request"] = request
     args: Dict[str, Any] = {"slug": slug, "app_env": str(pull.get("appEnv") or "dev"), "request": request,
                             "history": history, "turn": turn,
-                            "conversation": ConversationTracker(str(agent_dir / ".local-conversation.json")).current()}
+                            "conversation": ConversationTracker(str(agent_dir / ".local-conversation.json")).current(),
+                            **soleon_local_run.user_argument()}
     if pull.get("channel"):
         args["channel"] = pull["channel"]
     try:
         client = client_factory(str(pull.get("serverUrl") or DEFAULT_SERVER_URL))
     except SoleonClientError as exc:
         return fallback, ["Soleon: could not reach Soleon for this turn's start ({}), so {}.".format(exc, MISSES_NOTE)]
-    answer: Dict[str, Any] = {}
-
-    def ask() -> None:
-        try:
-            answer["envelope"] = await_control(client, slug, client.call_tool("get_agent_turn_start", args),
-                                               app_env=args["app_env"], interval_s=1.0)
-        except SoleonClientError as exc:
-            answer["error"] = exc
-            answer["lacks"] = _server_lacks_turn_start(client)
-        except Exception as exc:  # noqa: BLE001 — reported below, never raised into the hook
-            answer["error"] = exc
-    # Bounded well inside the hook's own timeout: Claude Code kills a hook that runs over, and then even the
-    # Sent-at line and the default controls would be lost, with nothing said.
-    worker = threading.Thread(target=ask, daemon=True, name="soleon-turn-start")
-    worker.start()
-    worker.join(TURN_START_WAIT_S)
-    if worker.is_alive():
-        return fallback, ["Soleon: the platform did not answer this turn's start within {} s, so {}.".format(
-            int(TURN_START_WAIT_S), MISSES_NOTE)]
-    if "error" in answer:
-        if answer.get("lacks"):
-            return fallback, ["Soleon: this server does not answer a turn's start yet (no get_agent_turn_start), "
-                              "so {}.".format(MISSES_NOTE)]
-        return fallback, ["Soleon: this turn's start failed on the platform ({}), so {}.".format(
-            answer["error"], MISSES_NOTE)]
-    envelope = answer.get("envelope")
-    if not isinstance(envelope, dict) or is_platform_error(envelope) or envelope.get("state") != "done" \
-            or not isinstance(envelope.get("result"), dict):
-        detail = describe_error(envelope) if isinstance(envelope, dict) else str(envelope)
-        return fallback, ["Soleon: this turn's start failed on the platform ({}), so {}.".format(detail, MISSES_NOTE)]
-    result = envelope["result"]
+    result, why = ask_platform(client, slug, "get_agent_turn_start", args, TURN_START_WAIT_S)
+    if result is None:
+        return fallback, ["Soleon: this turn's start was not answered: {}. So {}.".format(why, MISSES_NOTE)]
+    soleon_reply_check.open_turn(agent_dir, escalation=result.get("escalation"), **kept)
     if info is not None and turn_budget(result) is not None:
         info["workingBudget"] = turn_budget(result)
     context: List[str] = []
@@ -476,9 +492,9 @@ def default_controls(agent_dir: Path) -> List[str]:
     return [note] if note and isinstance(pull, dict) and pull.get("turnControlsPerTurn") is True else []
 
 
-def _server_lacks_turn_start(client) -> bool:
+def _server_lacks(client, tool: str) -> bool:
     try:
-        return not any(t.get("name") == "get_agent_turn_start" for t in client.list_tools())
+        return not any(t.get("name") == tool for t in client.list_tools())
     except Exception:  # noqa: BLE001 — unknown: reported as a failure, not as a missing tool
         return False
 
@@ -507,6 +523,7 @@ def start(hook: Dict[str, Any], now=None, out=None, client_factory=SoleonMcpClie
         return EXIT_OK
     now = now or time.time
     record = {"turn": mint_turn_id(), "agentId": hook.get("agent_id"), "startedAt": now(), "source": "hook"}
+    soleon_reply_check.forget(agent_dir)
     try:
         (agent_dir / TURN_FILE_NAME).write_text(json.dumps(record), encoding="utf-8")
     except OSError as exc:
@@ -588,14 +605,17 @@ def load_transcript(path: str) -> List[Dict[str, Any]]:
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(rec, dict) and isinstance(rec.get("message"), dict):
+            if soleon_local_run.is_message(rec):
                 records.append(rec)
     return records
 
 
 def turn_from_transcript(records: List[Dict[str, Any]], last_assistant_message: Optional[str] = None) -> Dict[str, Any]:
     """The turn a subagent transcript describes: prompt, answer, timing, the
-    locally-run tool calls (as steps) and every tool name used."""
+    locally-run tool calls (as steps) and every tool name used. A continued
+    conversation keeps its earlier turns, and those were recorded when they
+    ended: only what follows the newest request is this turn."""
+    records = records[soleon_reply_check.request_index(records):]
     prompt = ""
     started_at: Optional[str] = None
     completed_at: Optional[str] = None
@@ -672,19 +692,13 @@ def turn_from_transcript(records: List[Dict[str, Any]], last_assistant_message: 
     }
 
 
-def resolve_turn_id(agent_dir: Path, agent_id: Optional[str], started_at_epoch: Optional[float]) -> str:
+def running_turn_id(agent_dir: Path, agent_id: Optional[str], started_at_epoch: Optional[float]) -> Optional[str]:
     """The id this run's tool calls were sent with: the hook/server file when
-    it is this run's (same agent id, or written for this run's window); else
-    a fresh id (a turn with no platform tool calls still gets recorded)."""
-    path = agent_dir / TURN_FILE_NAME
+    it is this run's (same agent id, or written for this run's window)."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads((agent_dir / TURN_FILE_NAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        data = None
-    try:
-        path.unlink()
-    except OSError:
-        pass
+        return None
     if isinstance(data, dict) and isinstance(data.get("turn"), str) and data["turn"]:
         if agent_id and data.get("agentId") == agent_id:
             return data["turn"]
@@ -692,7 +706,53 @@ def resolve_turn_id(agent_dir: Path, agent_id: Optional[str], started_at_epoch: 
         if data.get("agentId") is None and isinstance(written, (int, float)) and started_at_epoch is not None \
                 and written >= started_at_epoch - 60:
             return data["turn"]
-    return mint_turn_id()
+    return None
+
+
+def resolve_turn_id(agent_dir: Path, agent_id: Optional[str], started_at_epoch: Optional[float]) -> str:
+    """`running_turn_id` of a turn that has ended (its file goes), else a fresh
+    id: a turn with no platform tool calls still gets recorded."""
+    turn = running_turn_id(agent_dir, agent_id, started_at_epoch)
+    try:
+        (agent_dir / TURN_FILE_NAME).unlink()
+    except OSError:
+        pass
+    return turn or mint_turn_id()
+
+
+def check_reply(agent_dir: Path, records: List[Dict[str, Any]], turn_id: Optional[str], draft: str, *, slug: str,
+                conversation: str, client_factory) -> Dict[str, Any]:
+    """The platform's check of the reply this run is about to give: `{"note"}` to hold it back with, else
+    `{"answer", "changed", "outcome", "message"?}`, the reply Soleon would deliver. `message` is for the person: why
+    the check did not run (the reply then goes as it is), or that Soleon would deliver another text."""
+    def unchecked(why: str) -> Dict[str, Any]:
+        return {"answer": draft, "changed": False, "outcome": "not checked",
+                "message": "Soleon: the platform's check of this reply did not run ({}); a platform turn's reply is "
+                           "checked before it is shown.".format(why)}
+
+    record = soleon_reply_check.load(agent_dir, turn_id)
+    if record is None:
+        # The turn's start could not read its request, and told the person so then.
+        _stderr("soleon: no request was kept for this turn, so its reply is not checked")
+        return {"answer": draft, "changed": False, "outcome": "not checked"}
+    try:
+        args = soleon_reply_check.arguments(record, slug=slug, conversation=conversation, draft=draft,
+                                            messages=soleon_reply_check.messages_of(records))
+        client = client_factory()
+    except (ValueError, SoleonClientError) as exc:
+        return unchecked(str(exc))
+    args.update(soleon_local_run.user_argument())
+    result, why = ask_platform(client, slug, "check_agent_reply", args, REPLY_CHECK_WAIT_S)
+    if result is None:
+        return unchecked(str(why))
+    if result.get("action") == "revise" and str(result.get("note") or "").strip():
+        soleon_reply_check.save(agent_dir, dict(record, state=result.get("state") or {}))
+        return {"note": str(result["note"])}
+    answer = result.get("answer") if isinstance(result.get("answer"), str) else draft
+    out = {"answer": answer, "changed": answer.strip() != draft.strip(), "outcome": str(result.get("outcome") or "")}
+    if out["changed"]:
+        out["message"] = "Soleon: the platform's check would deliver this reply as:\n\n{}".format(answer)
+    return out
 
 
 def _epoch(iso: Optional[str]) -> Optional[float]:
@@ -727,8 +787,6 @@ def stop(hook: Dict[str, Any], client_factory=SoleonMcpClient, now=None) -> int:
         _stderr("soleon: could not read the subagent transcript: {}".format(exc))
         return EXIT_OK
     turn = turn_from_transcript(records, hook.get("last_assistant_message"))
-    model_note = note_models(agent_dir, hook, records, now)
-    turn_id = resolve_turn_id(agent_dir, hook.get("agent_id"), _epoch(turn.get("started_at")))
     try:
         pull = json.loads((agent_dir / "pull.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -736,20 +794,48 @@ def stop(hook: Dict[str, Any], client_factory=SoleonMcpClient, now=None) -> int:
     slug = str(pull.get("slug") or hook.get("agent_type"))
     server_url = str(pull.get("serverUrl") or DEFAULT_SERVER_URL)
     conversation = ConversationTracker(str(agent_dir / ".local-conversation.json"), now=now).current()
-    # Before the answer is shown: a progress message still being decided, and
-    # every file the agent handed over this turn (soleon_progress.py).
-    local_names = {s["name"] for s in turn["steps"]}
-    shown: List[str] = []
-    lead = [model_note] if model_note else []
     clients: List[Any] = []
     clients_lock = threading.Lock()
 
     def shared_client(url: str = server_url):
-        # One client (one token read) for the turn's files and its record.
+        # One client (one token read) for the reply's check, the turn's files and its record.
         with clients_lock:
             if not clients:
                 clients.append(client_factory(url))
             return clients[0]
+
+    extraction = extraction_args(str(agent_dir / EXTRACTION_FILE))
+    lead: List[str] = []
+    if not extraction:  # an extraction job's answer is a file for the job, never a reply to a person
+        draft = hook.get("last_assistant_message")
+        draft = draft if isinstance(draft, str) else turn["response"]
+        started = _epoch(turn.get("started_at"))
+        running = running_turn_id(agent_dir, hook.get("agent_id"), started)
+        checked = check_reply(agent_dir, records, running, draft, slug=slug, conversation=conversation,
+                              client_factory=shared_client)
+        if checked.get("note"):
+            sys.stdout.write(json.dumps({"decision": "block", "reason": checked["note"]}))
+            sys.stdout.flush()
+            return EXIT_OK
+        turn["response"] = checked["answer"][:TEXT_MAX]
+        turn["status"] = "completed" if turn["response"].strip() else "failed"
+        if checked.get("message"):
+            _stderr(checked["message"])
+            lead.append(checked["message"])
+        try:
+            soleon_reply_check.hand_over(checked["answer"], changed=checked["changed"], outcome=checked["outcome"],
+                                         turn=running or "")
+        except OSError as exc:
+            _stderr("soleon: could not hand the checked reply to the app: {}".format(exc))
+        soleon_reply_check.forget(agent_dir)
+    model_note = note_models(agent_dir, hook, records, now)
+    if model_note:
+        lead.insert(0, model_note)
+    turn_id = resolve_turn_id(agent_dir, hook.get("agent_id"), _epoch(turn.get("started_at")))
+    # Before the answer is shown: a progress message still being decided, and
+    # every file the agent handed over this turn (soleon_progress.py).
+    local_names = {s["name"] for s in turn["steps"]}
+    shown: List[str] = []
 
     payload = {
         "slug": slug, "app_env": "dev", "conversation": conversation, "turn": turn_id,
@@ -762,7 +848,7 @@ def stop(hook: Dict[str, Any], client_factory=SoleonMcpClient, now=None) -> int:
         payload["completed_at"] = turn["completed_at"]
     # Under a LOCAL extraction job the turn's calls ran on the job's session;
     # the record goes there too.
-    payload.update(extraction_args(str(agent_dir / EXTRACTION_FILE)))
+    payload.update(extraction or soleon_local_run.user_argument())
     # The record goes as soon as the platform's final check has answered, and
     # runs while the turn's files download (soleon_progress.finish on_checked):
     # it was the last 3 s of every turn, after the downloads.

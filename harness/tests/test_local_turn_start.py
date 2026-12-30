@@ -225,7 +225,7 @@ def test_what_the_run_cannot_emulate_is_said_to_the_person(tmp_path):
 def test_a_server_without_turn_starts_is_a_visible_warning_never_a_made_up_note(tmp_path):
     _pulled(tmp_path)
     out = _start(tmp_path, _Client(error=ToolError("Unknown tool", {"error": "jsonrpc_error"}), tools=()))
-    assert "does not answer a turn's start yet" in out["systemMessage"]
+    assert "this server has no get_agent_turn_start yet" in out["systemMessage"]
     assert "misses the platform's per-turn [Turn start] note" in out["systemMessage"]
     context = out["hookSpecificOutput"]["additionalContext"]
     assert "[Turn start]" not in context and DEFAULT_NOTE in context  # the platform's default controls only
@@ -234,7 +234,7 @@ def test_a_server_without_turn_starts_is_a_visible_warning_never_a_made_up_note(
 def test_a_failed_turn_start_says_so(tmp_path):
     _pulled(tmp_path)
     out = _start(tmp_path, _Client(error=ToolError("boom", {"error": "op_failed"})))
-    assert "this turn's start failed on the platform" in out["systemMessage"]
+    assert "this turn's start was not answered: it failed on the platform (boom)" in out["systemMessage"]
 
 
 def test_a_request_that_cannot_be_read_is_said(tmp_path):
@@ -397,7 +397,7 @@ def test_a_slow_platform_is_bounded_and_the_default_controls_still_reach_the_age
     monkeypatch.setattr(hooks, "TURN_START_WAIT_S", 0.2)
     out = _start(tmp_path, _Slow())
     gate.set()
-    assert "did not answer this turn's start within" in out["systemMessage"]
+    assert "this turn's start was not answered: the platform did not answer within" in out["systemMessage"]
     assert DEFAULT_NOTE in out["hookSpecificOutput"]["additionalContext"]
 
 
