@@ -451,7 +451,7 @@ def _write_file(ws: Workspace, path: Optional[str] = None, content: Optional[str
         if existed and not _explicit_yes(overwrite):
             return _already_exists(rel)
         fp.parent.mkdir(parents=True, exist_ok=True)
-        fp.write_text(str(content), encoding="utf-8")
+        fp.write_bytes(str(content).encode("utf-8"))  # exactly the content passed, on Windows too
         return ("{} {} with {} characters. The file holds exactly the content you passed, so there is no need "
                 "to read it back.".format("Replaced" if existed else "Created", rel, len(str(content))))
     except PermissionError as e:

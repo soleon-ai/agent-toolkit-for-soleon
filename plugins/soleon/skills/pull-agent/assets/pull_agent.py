@@ -937,7 +937,8 @@ def materialize(args: argparse.Namespace) -> int:
         plugin_root, agent_dir, slug, args.server_url, readable_extra,
     )
     main_path = agents_dir / "{}.md".format(slug)
-    main_path.write_text(fm + body, encoding="utf-8")
+    # Bytes: Windows would turn every line end of the prompt into two characters Soleon does not send.
+    main_path.write_bytes((fm + body).encode("utf-8"))
 
     helper_paths = []
     helper_specs: Dict[str, Dict[str, Any]] = {}
@@ -956,7 +957,7 @@ def materialize(args: argparse.Namespace) -> int:
                                     h_effort, ext, plugin_root, agent_dir, slug, args.server_url, readable_extra)
         h_body = helper_body(h, slug, display_name, ext, agent_dir)
         p = agents_dir / "{}.md".format(h_name)
-        p.write_text(h_fm + h_body, encoding="utf-8")
+        p.write_bytes((h_fm + h_body).encode("utf-8"))
         helper_paths.append(p)
         helper_specs[h["id"]] = {"system": h_body, "model": h_model, "effort": h_effort, "external": ext}
     workflow_paths = []
@@ -966,7 +967,7 @@ def materialize(args: argparse.Namespace) -> int:
         wdir.mkdir(parents=True, exist_ok=True)
         p = wdir / "SKILL.md"
         text = workflow_skill(w, slug, display_name, members_by_id, agent_dir, model_names)
-        p.write_text(text, encoding="utf-8")
+        p.write_bytes(text.encode("utf-8"))
         workflow_paths.append(p)
         # The manager's system prompt is the skill minus its frontmatter.
         workflow_prompts[w["id"]] = text.split("\n---\n", 1)[-1].lstrip("\n")
@@ -1046,6 +1047,12 @@ def materialize(args: argparse.Namespace) -> int:
         # this one time a restart is needed before the agent is callable.
         "agentsDirCreated": agents_dir_created,
     }
+    # This pull put the platform's version in place, which settles a save conflict from before it. Left behind, it
+    # stopped every later refresh, so the local copy fell behind the draft (Flyer Builder, 2026-12-29).
+    try:
+        (pull_dir / doc.CONFLICT_JSON).unlink()
+    except FileNotFoundError:
+        pass
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
 

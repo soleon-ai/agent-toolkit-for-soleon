@@ -652,3 +652,13 @@ def test_an_older_server_without_turn_controls_keeps_the_bands_effort(pulled):
     text = (root / ".claude" / "agents" / f"{SLUG}.md").read_text(encoding="utf-8")
     assert "## Turn Controls" not in text
     assert summary["turnControls"] is None and summary["thinking"] is None and summary["effort"] == "high"
+
+
+def test_a_pull_settles_an_earlier_save_conflict_and_keeps_the_prompts_line_ends(tmp_path):
+    agent_dir = make_pulled_dir(tmp_path)
+    (agent_dir / ".pull" / "conflict.json").write_text("{}")
+    proc = _run("materialize", "--slug", SLUG, "--dir", str(agent_dir), "--server-url", SERVER_URL,
+                "--model", "sonnet", "--plugin-root", str(PLUGIN), cwd=tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert not (agent_dir / ".pull" / "conflict.json").exists()
+    assert b"\r\n" not in Path(json.loads(proc.stdout)["subagentFile"]).read_bytes()

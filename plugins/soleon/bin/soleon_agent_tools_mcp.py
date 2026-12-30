@@ -697,7 +697,7 @@ def system_prompt_as_file(cmd: List[str]) -> Tuple[List[str], Optional[str]]:
         return cmd, None
     import tempfile
     fd, path = tempfile.mkstemp(prefix="soleon-helper-prompt-", suffix=".txt")
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
         handle.write(cmd[at + 1])
     return cmd[:at] + ["--system-prompt-file", path] + cmd[at + 2:], path
 
