@@ -118,6 +118,26 @@ def test_wait_returns_the_result_when_the_call_finishes(tmp_path):
     bg.close()
 
 
+def test_two_waits_made_together_both_end_when_the_call_finishes(tmp_path):
+    # As on the platform. The first one's answer took the result, and the second sat its whole five minutes.
+    background, gate, answers = bgm.BackgroundCalls(str(tmp_path)), threading.Event(), []
+    background.start("t", lambda: (gate.wait(5), {"content": [{"type": "text", "text": "ok"}]})[1])
+
+    def one_wait():
+        answers.append(background.wait(timeout_s=20))
+        background.take_finished()
+
+    waits = [threading.Thread(target=one_wait) for _ in range(2)]
+    for w in waits:
+        w.start()
+    time.sleep(0.1)
+    gate.set()
+    for w in waits:
+        w.join(8)
+    assert len(answers) == 2 and all(a.startswith("Finished") for a in answers)
+    assert background.wait(timeout_s=20) == "No background calls are running."
+
+
 def test_cancel_ends_the_helper_process_and_nothing_comes_back(tmp_path):
     server, bg, gate, started = _server(tmp_path)
     server.call("subagent_research", {"task": "x"})

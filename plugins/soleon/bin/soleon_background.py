@@ -245,10 +245,16 @@ class BackgroundCalls:
             limit = MAX_WAIT_S if timeout_s is None else max(0.0, min(float(timeout_s), MAX_WAIT_S))
             deadline = time.monotonic() + limit
 
+            # Two waits made in one step both end when a call finishes, as on the platform, which hands results over
+            # only after the whole step. Here the first wait's answer takes the result with it, so a wait for the
+            # next one also ends when a call that was open as it began is done, whoever was given the result.
+            pending = [c for c in self._calls.values() if not c.delivered]
+
             def ready() -> bool:
                 if watched is not None:
                     return all(c.done for c in watched)
-                return any(c.done and not c.delivered for c in self._calls.values())
+                return any(c.done for c in pending) or any(
+                    c.done and not c.delivered for c in self._calls.values())
 
             while not ready():
                 left = deadline - time.monotonic()
